@@ -481,6 +481,39 @@ export class XenditPaymentProvider implements PaymentProvider {
     }
   }
 
+  /**
+   * Memicu simulasi pembayaran resmi pada Xendit Sandbox API v3.
+   * Ditolak keras apabila secretKey bukan Sandbox (`xnd_development_...`).
+   */
+  public async simulateSandboxCharge(
+    transactionReference: string,
+    amount: number
+  ): Promise<{ simulated: boolean; status: string; rawResponse: unknown }> {
+    if (
+      this.credentials.mode !== 'SANDBOX' ||
+      !this.credentials.secretKey.startsWith('xnd_development_')
+    ) {
+      throw new Error(
+        'FORBIDDEN: Simulasi Sandbox Xendit dilarang pada mode Live Production.'
+      );
+    }
+
+    const data = await this.request<Record<string, unknown>>(
+      `/v3/payment_requests/${encodeURIComponent(transactionReference)}/simulate`,
+      {
+        method: 'POST',
+        includeApiVersion: true,
+        body: { amount },
+      }
+    );
+
+    return {
+      simulated: true,
+      status: String(data?.status || 'SUCCEEDED').toUpperCase(),
+      rawResponse: data,
+    };
+  }
+
   public async refund(req: RefundRequest): Promise<RefundResponse> {
     // Virtual Account tidak mendukung direct refund API di Xendit
     if (!isDirectRefundSupportedChannel(req.channelCode)) {

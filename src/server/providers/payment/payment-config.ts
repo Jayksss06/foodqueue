@@ -62,6 +62,25 @@ export function assertSimulationAllowed(): void {
   }
 }
 
+/**
+ * Simulasi resmi Xendit Sandbox (POST /v3/payment_requests/{id}/simulate)
+ * HANYA diizinkan jika provider adalah XENDIT dan mode adalah SANDBOX (key xnd_development_...).
+ * Selalu ditolak pada Live Production (xnd_production_...) maupun MOCK.
+ */
+export function isXenditSandboxSimulateAllowed(): boolean {
+  if (getConfiguredProviderName() !== 'XENDIT') return false;
+  const creds = getXenditCredentials();
+  return creds.mode === 'SANDBOX' && creds.secretKey.startsWith('xnd_development_');
+}
+
+export function assertXenditSandboxSimulateAllowed(): void {
+  if (!isXenditSandboxSimulateAllowed()) {
+    throw new Error(
+      'FORBIDDEN: Simulasi Sandbox Xendit hanya tersedia saat mode XENDIT SANDBOX aktif.'
+    );
+  }
+}
+
 export function getAppBaseUrl(): string {
   const raw = process.env.NEXT_PUBLIC_APP_URL?.trim() || 'http://localhost:3000';
   return raw.replace(/\/+$/, '');

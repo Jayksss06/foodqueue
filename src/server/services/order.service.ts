@@ -621,7 +621,8 @@ export class OrderService {
   }
 
   /**
-   * Pembersihan otomatis pesanan yang waktu pembayarannya kedaluwarsa (BR-08)
+   * Pembersihan otomatis pesanan yang waktu pembayarannya kedaluwarsa (BR-08).
+   * Sebelum membatalkan pesanan Xendit, lakukan verifikasi aktif ke gateway untuk menghindari pembatalan pesanan yang baru saja dibayar.
    */
   public static async expireStaleOrders(): Promise<number> {
     const now = new Date();
@@ -630,17 +631,38 @@ export class OrderService {
         status: 'PENDING_PAYMENT',
         expiresAt: { lt: now },
       },
-      select: { id: true },
+      include: {
+        payment: {
+          select: {
+            provider: true,
+            transactionReference: true,
+          },
+        },
+      },
+      orderBy: { expiresAt: 'asc' },
+      take: 50,
     });
 
     let count = 0;
     for (const stale of staleOrders) {
       try {
+        if (stale.payment?.provider === 'XENDIT' && stale.payment.transactionReference) {
+          const { PaymentService } = await import('./payment.service');
+          const syncRes = await PaymentService.syncPaymentStatus(
+            { isSystem: true },
+            stale.id
+          );
+          if (syncRes.orderStatus === 'CANCELLED') {
+            count++;
+          }
+          continue;
+        }
+
         await this.changeOrderStatus(
           { id: 'SYSTEM', role: 'SYSTEM' },
           stale.id,
           'CANCELLED',
-          'Waktu pembayaran kedaluwarsa (15 menit).'
+          'Batas waktu pembayaran telah berakhir.'
         );
         count++;
       } catch (err) {

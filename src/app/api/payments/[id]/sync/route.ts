@@ -4,11 +4,28 @@ import { syncPaymentSchema } from '@/validators';
 import { PaymentService } from '@/server/services/payment.service';
 import { apiSuccess } from '@/server/http/response';
 import { handleRouteError } from '@/server/http/error-handler';
+import {
+  checkRateLimit,
+  createRateLimitExceededResponse,
+  getClientIp,
+} from '@/server/http/rate-limit';
 
 export const POST = withOptionalAuth(
   async (req: NextRequest, ctx: OptionalAuthContext, routeContext: unknown) => {
     try {
       const orderId = await getRouteParam(routeContext, 'id', req);
+      const rateLimit = await checkRateLimit(`${orderId}:${ctx.user?.id || getClientIp(req)}`, {
+        namespace: 'payments:sync',
+        limit: 25,
+        windowSeconds: 60,
+      });
+      if (!rateLimit.allowed) {
+        return createRateLimitExceededResponse(
+          rateLimit,
+          'Terlalu banyak permintaan sinkronisasi status pembayaran. Tunggu beberapa detik.'
+        );
+      }
+
       const { searchParams } = new URL(req.url);
 
       let parsedBody: { token?: string } = {};

@@ -8,6 +8,7 @@ import {
 } from '../providers/payment/payment-channels';
 import {
   assertSimulationAllowed,
+  assertXenditSandboxSimulateAllowed,
   getAppBaseUrl,
   getPaymentRuntimeConfig,
   getXenditCredentials,
@@ -20,6 +21,7 @@ import {
   parseXenditWebhookPayload,
   renderQrCodeDataUrl,
   verifyXenditCallbackToken,
+  XenditPaymentProvider,
 } from '../providers/payment/xendit-payment-provider';
 import { OrderService } from './order.service';
 import { NotificationService } from './notification.service';
@@ -254,7 +256,7 @@ export class PaymentService {
    * Sinkronisasi status pembayaran secara aktif ke Xendit (fallback jika webhook sempat tertunda).
    */
   public static async syncPaymentStatus(
-    auth: { user?: UserSession | null; guestToken?: string | null } | UserSession,
+    auth: { user?: UserSession | null; guestToken?: string | null; isSystem?: boolean } | UserSession,
     orderId: string
   ) {
     const order = await prisma.order.findUnique({
@@ -271,8 +273,10 @@ export class PaymentService {
 
     const sessionUser = 'role' in auth ? auth : auth.user;
     const guestToken = 'role' in auth ? null : auth.guestToken;
+    const isSystem = 'role' in auth ? false : Boolean(auth.isSystem);
 
     const isAuthorized =
+      isSystem ||
       (sessionUser &&
         (order.userId === sessionUser.id ||
           sessionUser.role === 'ADMIN' ||
@@ -292,8 +296,35 @@ export class PaymentService {
       };
     }
 
-    // Jika order sudah lewat expiresAt namun belum dieksekusi cron, cek dulu ke gateway bila Xendit
-    if (order.payment.provider !== 'XENDIT' || !order.payment.transactionReference) {
+    const now = new Date();
+    const isOrderPastExpiry = Boolean(order.expiresAt && order.expiresAt <= now);
+
+    // Jika order sudah kedaluwarsa sebelum charge Xendit sempat dibuat, langsung batalkan & lepaskan slot
+    if (!order.payment.transactionReference) {
+      if (isOrderPastExpiry) {
+        await OrderService.changeOrderStatus(
+          { id: 'SYSTEM', role: 'SYSTEM' },
+          order.id,
+          'CANCELLED',
+          'Batas waktu pembayaran berakhir sebelum instruksi pembayaran dibuat.'
+        );
+        return {
+          synced: true,
+          orderStatus: 'CANCELLED',
+          paymentStatus: 'EXPIRED',
+          paid: false,
+        };
+      }
+
+      return {
+        synced: false,
+        orderStatus: order.status,
+        paymentStatus: order.payment.status,
+        paid: false,
+      };
+    }
+
+    if (order.payment.provider !== 'XENDIT') {
       return {
         synced: false,
         orderStatus: order.status,
@@ -331,7 +362,7 @@ export class PaymentService {
       };
     }
 
-    if (remote.status === 'EXPIRED') {
+    if (remote.status === 'EXPIRED' || (isOrderPastExpiry && remote.status === 'PENDING')) {
       await this.markPaymentExpired(
         order.payment.id,
         order.id,
@@ -666,26 +697,28 @@ export class PaymentService {
       throw new Error('NOT_FOUND: Pesanan tidak ditemukan saat settlement.');
     }
 
-    if (claimed.count === 0) {
+    if (claimed.count === 0 && order.status !== 'PENDING_PAYMENT') {
       return {
         alreadyPaid: true,
         orderStatus: order.status,
       };
     }
 
-    await prisma.paymentAttempt.create({
-      data: {
-        paymentId: params.paymentId,
-        status: 'PAID',
-        method: order.payment?.method,
-        channelCode: params.channelCode || order.payment?.channelCode,
-        providerEventId: params.providerEventId,
-        message: params.note,
-        rawResponse: params.rawResponse ? (params.rawResponse as any) : undefined,
-      },
-    });
+    if (claimed.count > 0 && order.status === 'PENDING_PAYMENT') {
+      await prisma.paymentAttempt.create({
+        data: {
+          paymentId: params.paymentId,
+          status: 'PAID',
+          method: order.payment?.method,
+          channelCode: params.channelCode || order.payment?.channelCode,
+          providerEventId: params.providerEventId,
+          message: params.note,
+          rawResponse: params.rawResponse ? (params.rawResponse as any) : undefined,
+        },
+      });
+    }
 
-    // Normal case: pesanan masih menunggu pembayaran
+    // Normal case atau recovery jika payment sudah PAID namun status order masih PENDING_PAYMENT
     if (order.status === 'PENDING_PAYMENT') {
       const updatedOrder = await OrderService.changeOrderStatus(
         { id: 'SYSTEM', role: 'SYSTEM' },
@@ -703,7 +736,7 @@ export class PaymentService {
       );
 
       return {
-        alreadyPaid: false,
+        alreadyPaid: claimed.count === 0,
         orderStatus: updatedOrder.status,
       };
     }
@@ -715,7 +748,9 @@ export class PaymentService {
         status: 'PAID',
         method: order.payment?.method,
         channelCode: params.channelCode || order.payment?.channelCode,
+        providerEventId: params.providerEventId,
         message: `LATE_PAYMENT_AFTER_CANCEL: Dana diterima setelah pesanan berstatus ${order.status}. Memerlukan rekonsiliasi/refund Admin.`,
+        rawResponse: params.rawResponse ? (params.rawResponse as any) : undefined,
       },
     });
 
@@ -745,22 +780,24 @@ export class PaymentService {
 
     if (!payment || payment.status === 'PAID') return;
 
-    await prisma.payment.updateMany({
+    const updated = await prisma.payment.updateMany({
       where: { id: paymentId, status: 'PENDING' },
       data: { status: 'EXPIRED' },
     });
 
-    await prisma.paymentAttempt.create({
-      data: {
-        paymentId,
-        status: 'EXPIRED',
-        method: payment.method,
-        channelCode: payment.channelCode,
-        providerEventId,
-        message: `Pembayaran ${transactionReference || ''} kedaluwarsa di gateway.`,
-        rawResponse: rawResponse ? (rawResponse as any) : undefined,
-      },
-    });
+    if (updated.count > 0) {
+      await prisma.paymentAttempt.create({
+        data: {
+          paymentId,
+          status: 'EXPIRED',
+          method: payment.method,
+          channelCode: payment.channelCode,
+          providerEventId,
+          message: `Pembayaran ${transactionReference || ''} kedaluwarsa di gateway.`,
+          rawResponse: rawResponse ? (rawResponse as any) : undefined,
+        },
+      });
+    }
 
     if (payment.order.status === 'PENDING_PAYMENT') {
       try {
@@ -790,6 +827,133 @@ export class PaymentService {
     } catch (err) {
       console.error('[PaymentService] Gagal mengirim notifikasi ke Admin:', err);
     }
+  }
+
+  /**
+   * Memicu simulasi resmi Xendit Sandbox API v3 (/v3/payment_requests/{id}/simulate)
+   * khusus untuk pengujian di mode XENDIT SANDBOX (diblokir keras di Live Production).
+   */
+  public static async simulateXenditSandboxPayment(
+    auth: { user?: UserSession | null; guestToken?: string | null } | UserSession,
+    orderId: string
+  ) {
+    assertXenditSandboxSimulateAllowed();
+
+    const order = await prisma.order.findUnique({
+      where: { id: orderId },
+      include: {
+        payment: true,
+        tenant: { select: { id: true, name: true, ownerId: true } },
+      },
+    });
+
+    if (!order) {
+      throw new Error('NOT_FOUND: Pesanan tidak ditemukan.');
+    }
+
+    const sessionUser = 'role' in auth ? auth : auth.user;
+    const guestToken = 'role' in auth ? null : auth.guestToken;
+
+    const isAuthorized =
+      (sessionUser && (order.userId === sessionUser.id || sessionUser.role === 'ADMIN')) ||
+      (guestToken && order.isGuest && order.guestToken === guestToken);
+
+    if (!isAuthorized) {
+      throw new Error('NOT_FOUND: Pesanan tidak ditemukan.');
+    }
+
+    if (order.status !== 'PENDING_PAYMENT') {
+      throw new Error(
+        `ORDER_NOT_PAYABLE: Pesanan sudah berstatus ${order.status}.`
+      );
+    }
+
+    if (!order.payment || order.payment.provider !== 'XENDIT' || !order.payment.transactionReference) {
+      throw new Error(
+        'BAD_REQUEST: Instruksi pembayaran Xendit belum dibuat. Pilih metode pembayaran terlebih dahulu.'
+      );
+    }
+
+    if (order.payment.method === 'EWALLET') {
+      throw new Error(
+        'BAD_REQUEST: Simulasi API Xendit hanya mendukung QRIS dan Virtual Account. Untuk E-Wallet, klik tombol "Buka Halaman Pembayaran" dan selesaikan di halaman simulator Xendit.'
+      );
+    }
+
+    const provider = getPaymentProviderByName('XENDIT', false);
+    if (!(provider instanceof XenditPaymentProvider)) {
+      throw new Error('PAYMENT_CONFIG_ERROR: Provider Xendit tidak tersedia.');
+    }
+
+    const simResult = await provider.simulateSandboxCharge(
+      order.payment.transactionReference,
+      order.payment.amount
+    );
+
+    // Sinkronkan status langsung agar UI segera ter-update walau webhook sempat tertunda
+    const syncResult = await this.syncPaymentStatus(auth, orderId);
+
+    return {
+      simulated: simResult.simulated,
+      gatewayStatus: simResult.status,
+      ...syncResult,
+    };
+  }
+
+  /**
+   * Menandai refund manual selesai atau mengeksekusi pembatalan/refund oleh Admin.
+   */
+  public static async resolveAdminManualRefund(orderId: string, adminUserId: string, note?: string) {
+    const order = await prisma.order.findUnique({
+      where: { id: orderId },
+      include: { payment: true },
+    });
+
+    if (!order || !order.payment) {
+      throw new Error('NOT_FOUND: Data pesanan atau pembayaran tidak ditemukan.');
+    }
+
+    if (order.payment.status !== 'PAID') {
+      throw new Error(
+        `BAD_REQUEST: Refund manual hanya berlaku untuk pembayaran berstatus PAID (status saat ini: ${order.payment.status}).`
+      );
+    }
+
+    const now = new Date();
+    await prisma.$transaction(async (tx) => {
+      await tx.payment.update({
+        where: { id: order.payment!.id },
+        data: {
+          status: 'REFUNDED',
+          refundedAt: now,
+        },
+      });
+
+      await tx.paymentAttempt.create({
+        data: {
+          paymentId: order.payment!.id,
+          status: 'REFUNDED',
+          method: order.payment!.method,
+          channelCode: order.payment!.channelCode,
+          providerEventId: `admin-manual-refund:${order.id}:${Date.now()}`,
+          message: note?.trim() || 'Pengembalian dana manual telah dikonfirmasi oleh Administrator.',
+        },
+      });
+    });
+
+    if (order.status === 'CANCELLED' || order.status === 'REJECTED') {
+      await OrderService.changeOrderStatus(
+        { id: adminUserId, role: 'ADMIN' },
+        order.id,
+        'REFUNDED',
+        note?.trim() || 'Pengembalian dana manual dikonfirmasi oleh Administrator.'
+      );
+    }
+
+    return {
+      orderId: order.id,
+      paymentStatus: 'REFUNDED',
+    };
   }
 
   /**

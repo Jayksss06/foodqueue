@@ -201,3 +201,8 @@ export const updateUserStatusSchema = z.object({
 });
 
 export const updateSystemSettingsSchema = z.record(z.string(), z.string());
+
+export const adminOrderPaymentActionSchema = z.object({
+  action: z.enum(['SYNC_GATEWAY', 'MARK_MANUAL_REFUNDED', 'CANCEL_AND_REFUND']),
+  note: z.string().max(250).optional(),
+});

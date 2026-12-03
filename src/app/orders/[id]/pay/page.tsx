@@ -91,6 +91,8 @@ function OrderPayContent({ orderId }: { orderId: string }) {
   const [chargeLoading, setChargeLoading] = useState(false);
   const [syncingStatus, setSyncingStatus] = useState(false);
   const [isSimulating, setIsSimulating] = useState(false);
+  const [isSandboxSimulating, setIsSandboxSimulating] = useState(false);
+  const [cancellingOrder, setCancellingOrder] = useState(false);
   const [paidSuccess, setPaidSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
@@ -98,6 +100,7 @@ function OrderPayContent({ orderId }: { orderId: string }) {
 
   const [timeLeftSeconds, setTimeLeftSeconds] = useState<number>(15 * 60);
   const pollCounterRef = useRef(0);
+  const expirySyncedRef = useRef(false);
   const isExpired = timeLeftSeconds <= 0;
 
   const channels = runtime?.channels || DEFAULT_CHANNELS;
@@ -119,6 +122,10 @@ function OrderPayContent({ orderId }: { orderId: string }) {
       .then(([orderJson, configJson]) => {
         if (configJson?.data) {
           setRuntime(configJson.data);
+        }
+
+        if (orderJson?.error?.message) {
+          setError(orderJson.error.message);
         }
 
         if (orderJson?.data) {
@@ -335,6 +342,21 @@ function OrderPayContent({ orderId }: { orderId: string }) {
     return () => clearInterval(interval);
   }, [order, timeLeftSeconds, paidSuccess, runtime?.provider, chargeData?.transactionReference, checkPaymentStatus]);
 
+  // Saat timer tepat menyentuh 00:00, lakukan 1x sinkronisasi akhir agar slot dilepas (atau bayar terakhir tertangkap)
+  useEffect(() => {
+    if (
+      !isExpired ||
+      !order ||
+      order.status !== 'PENDING_PAYMENT' ||
+      paidSuccess ||
+      expirySyncedRef.current
+    ) {
+      return;
+    }
+    expirySyncedRef.current = true;
+    void checkPaymentStatus(true, false);
+  }, [isExpired, order, paidSuccess, checkPaymentStatus]);
+
   const handleCopy = async (key: string, value: string) => {
     try {
       await navigator.clipboard.writeText(value);
@@ -368,6 +390,74 @@ function OrderPayContent({ orderId }: { orderId: string }) {
       customerPhone: selectedEwalletChannel === 'OVO' ? ewalletPhone.trim() : undefined,
       forceRefresh: selectedEwalletChannel === 'OVO',
     });
+  };
+
+  const handleSandboxSimulatePayment = async () => {
+    if (runtime?.provider !== 'XENDIT' || runtime?.mode !== 'SANDBOX' || !chargeData?.transactionReference) {
+      return;
+    }
+
+    setIsSandboxSimulating(true);
+    setError(null);
+    setInfoMsg(null);
+
+    try {
+      const res = await fetch(`/api/payments/${orderId}/sandbox-simulate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: token || undefined }),
+      });
+
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error?.message || 'Gagal menjalankan simulasi Xendit Sandbox.');
+      }
+
+      if (json.data?.paid || json.data?.orderStatus === 'PAID') {
+        setPaidSuccess(true);
+        setTimeout(() => router.replace(getTrackUrl()), 1200);
+        return;
+      }
+
+      setInfoMsg('Simulasi terkirim ke Xendit Sandbox! Menunggu webhook konfirmasi dari Xendit (2–4 detik)...');
+      setTimeout(() => void checkPaymentStatus(true, false), 2000);
+      setTimeout(() => void checkPaymentStatus(true, false), 4500);
+    } catch (err: any) {
+      setError(err.message || 'Gagal memicu simulasi Xendit Sandbox.');
+    } finally {
+      setIsSandboxSimulating(false);
+    }
+  };
+
+  const handleCancelUnpaidOrder = async () => {
+    if (!confirm('Batalkan pesanan ini? Slot pengambilan dan stok menu akan dilepaskan kembali.')) {
+      return;
+    }
+
+    setCancellingOrder(true);
+    setError(null);
+    try {
+      const url = token
+        ? `/api/orders/${orderId}/cancel?token=${encodeURIComponent(token)}`
+        : `/api/orders/${orderId}/cancel`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reason: 'Dibatalkan pelanggan dari halaman pembayaran.',
+          token: token || undefined,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error?.message || 'Gagal membatalkan pesanan.');
+      }
+      router.replace(getTrackUrl());
+    } catch (err: any) {
+      setError(err.message || 'Gagal membatalkan pesanan.');
+    } finally {
+      setCancellingOrder(false);
+    }
   };
 
   const handleSimulatePayment = async (outcome: 'SUCCESS' | 'FAILURE', autoAdvanceToReady = false) => {
@@ -783,6 +873,37 @@ function OrderPayContent({ orderId }: { orderId: string }) {
                         </Button>
                       </div>
                     )}
+
+                    {!chargeData?.qrImageDataUrl && (
+                      <div style={{ marginTop: '0.85rem' }}>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => initiateCharge('QRIS', 'QRIS', { forceRefresh: true })}
+                          icon={<RefreshCw size={15} />}
+                        >
+                          Muat Ulang QRIS
+                        </Button>
+                      </div>
+                    )}
+
+                    {runtime?.mode === 'SANDBOX' && chargeData?.qrPayload === 'some-random-qr-string' && (
+                      <div
+                        style={{
+                          marginTop: '0.9rem',
+                          padding: '0.65rem 0.85rem',
+                          borderRadius: 'var(--radius-md)',
+                          background: '#FFFBEB',
+                          border: '1px solid #FDE68A',
+                          color: '#92400E',
+                          fontSize: '0.78rem',
+                          lineHeight: 1.45,
+                          textAlign: 'left',
+                        }}
+                      >
+                        <strong>Info Xendit Sandbox:</strong> QR di atas berisi string uji <code>some-random-qr-string</code> (tidak dapat di-scan aplikasi e-wallet asli hingga Live Key diaktifkan). Gunakan tombol simulasi Sandbox Xendit di bawah untuk menguji alur sukses otomatis.
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -839,6 +960,21 @@ function OrderPayContent({ orderId }: { orderId: string }) {
                     <div style={{ fontSize: '0.8rem', color: 'var(--color-ink-500)', marginTop: '0.5rem' }}>
                       Atas Nama: <strong>{chargeData?.vaAccountName || 'FoodQueue Kampus'}</strong>
                     </div>
+
+                    {!chargeData?.vaNumber && (
+                      <div style={{ marginTop: '0.85rem' }}>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() =>
+                            initiateCharge('VIRTUAL_ACCOUNT', selectedVaChannel, { forceRefresh: true })
+                          }
+                          icon={<RefreshCw size={15} />}
+                        >
+                          Muat Ulang Nomor VA
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -996,7 +1132,95 @@ function OrderPayContent({ orderId }: { orderId: string }) {
                 Saya Sudah Bayar
               </Button>
             </div>
+            <div style={{ marginTop: '0.75rem', paddingTop: '0.7rem', borderTop: '1px dashed var(--color-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <span style={{ fontSize: '0.76rem', color: 'var(--color-ink-500)' }}>
+                Ingin mengganti menu atau slot pengambilan?
+              </span>
+              <button
+                type="button"
+                disabled={cancellingOrder}
+                onClick={handleCancelUnpaidOrder}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  padding: 0,
+                  color: 'var(--color-danger-text)',
+                  fontSize: '0.78rem',
+                  fontWeight: 700,
+                  cursor: cancellingOrder ? 'not-allowed' : 'pointer',
+                  textDecoration: 'underline',
+                }}
+              >
+                {cancellingOrder ? 'Membatalkan...' : 'Batalkan Pesanan'}
+              </button>
+            </div>
           </Card>
+
+          {/* XENDIT SANDBOX OFFICIAL SIMULATE PANEL — HANYA TAMPIL SAAT XENDIT + SANDBOX (QRIS & VA) */}
+          {runtime?.provider === 'XENDIT' &&
+            runtime?.mode === 'SANDBOX' &&
+            chargeData?.transactionReference &&
+            (selectedMethod === 'QRIS' || selectedMethod === 'VIRTUAL_ACCOUNT') && (
+              <div
+                style={{
+                  padding: '1.15rem',
+                  borderRadius: 'var(--radius-xl)',
+                  backgroundColor: '#FFFBEB',
+                  border: '2px dashed #F59E0B',
+                  textAlign: 'center',
+                  marginBottom: '1.15rem',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                    fontSize: '0.78rem',
+                    fontWeight: 800,
+                    color: '#B45309',
+                    textTransform: 'uppercase',
+                    marginBottom: '0.45rem',
+                  }}
+                >
+                  <Sparkles size={15} /> Uji Pembayaran Xendit Sandbox
+                </div>
+
+                <p style={{ fontSize: '0.8rem', color: '#78350F', marginBottom: '0.85rem', lineHeight: 1.45 }}>
+                  Memanggil API resmi Xendit Sandbox (<code>/v3/payment_requests/.../simulate</code>) untuk {selectedMethod === 'QRIS' ? 'QRIS' : 'Virtual Account'} agar Xendit mengirim webhook pembayaran sukses nyata ke server FoodQueue. Panel ini hilang otomatis di Live Production.
+                </p>
+
+                <Button
+                  size="lg"
+                  loading={isSandboxSimulating}
+                  onClick={handleSandboxSimulatePayment}
+                  style={{ width: '100%', backgroundColor: '#D97706' }}
+                  icon={<CheckCircle2 size={18} />}
+                >
+                  Simulasikan Bayar via Xendit Sandbox API
+                </Button>
+              </div>
+            )}
+
+          {runtime?.provider === 'XENDIT' &&
+            runtime?.mode === 'SANDBOX' &&
+            selectedMethod === 'EWALLET' &&
+            chargeData?.channelCode === selectedEwalletChannel && (
+              <div
+                style={{
+                  padding: '0.85rem 1rem',
+                  borderRadius: 'var(--radius-lg)',
+                  backgroundColor: '#FFFBEB',
+                  border: '1px solid #FDE68A',
+                  color: '#78350F',
+                  fontSize: '0.79rem',
+                  lineHeight: 1.45,
+                  marginBottom: '1.15rem',
+                }}
+              >
+                <strong>Tips Uji Xendit Sandbox (E-Wallet):</strong> Klik tombol <strong>Buka Halaman Pembayaran</strong> di atas lalu tekan tombol konfirmasi/bayar di halaman simulator Xendit.
+              </div>
+            )}
 
           {/* SIMULATION ACTION BUTTONS — HANYA TAMPIL DI LOCAL DEV + MOCK PROVIDER */}
           {runtime?.simulationEnabled && (

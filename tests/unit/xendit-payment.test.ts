@@ -8,6 +8,8 @@ import {
   getXenditMode,
   isSimulationAllowed,
   assertSimulationAllowed,
+  isXenditSandboxSimulateAllowed,
+  assertXenditSandboxSimulateAllowed,
 } from '@/server/providers/payment/payment-config';
 import { getActivePaymentProvider } from '@/server/providers/payment/payment-provider.factory';
 import {
@@ -360,5 +362,53 @@ describe('Production Guard & Payment Environment Config', () => {
     expect(normalizeIndonesianPhoneToE164('6281234567890')).toBe('+6281234567890');
     expect(normalizeIndonesianPhoneToE164('+6281234567890')).toBe('+6281234567890');
     expect(sanitizeVaDisplayName('Ibu Hj. Siti Sari!')).toBe('FoodQueue Ibu Hj Siti Sari');
+  });
+
+  it('allows Xendit Sandbox simulate ONLY with xnd_development_ key and blocks in Live Production', async () => {
+    (process.env as any).NODE_ENV = 'production';
+    process.env.PAYMENT_PROVIDER = 'XENDIT';
+    process.env.XENDIT_SECRET_KEY = 'xnd_development_sandbox_only_123';
+    expect(isXenditSandboxSimulateAllowed()).toBe(true);
+    expect(() => assertXenditSandboxSimulateAllowed()).not.toThrow();
+
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ status: 'SUCCEEDED' }),
+    });
+    const sandboxProvider = new XenditPaymentProvider(
+      {
+        secretKey: 'xnd_development_sandbox_only_123',
+        webhookToken: 'wh-1',
+        apiBaseUrl: 'https://api.xendit.co',
+        apiVersion: '2024-11-11',
+        mode: 'SANDBOX',
+      },
+      mockFetch as unknown as typeof fetch
+    );
+    const simRes = await sandboxProvider.simulateSandboxCharge('pr-qris-001', 16000);
+    expect(simRes.simulated).toBe(true);
+    expect(simRes.status).toBe('SUCCEEDED');
+    expect(mockFetch).toHaveBeenCalledWith(
+      'https://api.xendit.co/v3/payment_requests/pr-qris-001/simulate',
+      expect.objectContaining({ method: 'POST' })
+    );
+
+    // Switching to Live Production MUST block sandbox simulate everywhere
+    process.env.XENDIT_SECRET_KEY = 'xnd_production_live_secret_key';
+    expect(isXenditSandboxSimulateAllowed()).toBe(false);
+    expect(() => assertXenditSandboxSimulateAllowed()).toThrow(/FORBIDDEN/);
+
+    const liveProvider = new XenditPaymentProvider(
+      {
+        secretKey: 'xnd_production_live_secret_key',
+        webhookToken: 'wh-live',
+        apiBaseUrl: 'https://api.xendit.co',
+        apiVersion: '2024-11-11',
+        mode: 'PRODUCTION',
+      },
+      vi.fn() as unknown as typeof fetch
+    );
+    await expect(liveProvider.simulateSandboxCharge('pr-live-001', 16000)).rejects.toThrow(/FORBIDDEN/);
   });
 });

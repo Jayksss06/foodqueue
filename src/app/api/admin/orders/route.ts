@@ -24,7 +24,20 @@ export const GET = withAuth(
             tenant: { select: { id: true, name: true } },
             user: { select: { id: true, name: true, email: true } },
             pickupSlot: true,
-            payment: true,
+            payment: {
+              include: {
+                attempts: {
+                  orderBy: { createdAt: 'desc' },
+                  take: 3,
+                  select: {
+                    id: true,
+                    status: true,
+                    message: true,
+                    createdAt: true,
+                  },
+                },
+              },
+            },
             items: true,
           },
           orderBy: { createdAt: 'desc' },

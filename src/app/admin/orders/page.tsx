@@ -10,14 +10,53 @@ import {
   Search,
   RefreshCw,
   Download,
+  RotateCcw,
+  AlertTriangle,
 } from 'lucide-react';
 
 export default function AdminOrdersPage() {
   const [orders, setOrders] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [actionOrderId, setActionOrderId] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+
+  const handlePaymentAction = async (
+    orderId: string,
+    action: 'SYNC_GATEWAY' | 'MARK_MANUAL_REFUNDED' | 'CANCEL_AND_REFUND',
+    confirmText?: string
+  ) => {
+    if (confirmText && !confirm(confirmText)) return;
+    try {
+      setActionOrderId(orderId);
+      setActionMsg(null);
+      const res = await fetch(`/api/admin/orders/${orderId}/payment-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error?.message || 'Gagal menjalankan aksi rekonsiliasi pembayaran.');
+      }
+      if (action === 'SYNC_GATEWAY') {
+        setActionMsg(
+          `Sinkronisasi Xendit selesai (Status Order: ${json.data?.orderStatus || '-'}, Status Bayar: ${json.data?.paymentStatus || '-'})`
+        );
+      } else if (action === 'MARK_MANUAL_REFUNDED') {
+        setActionMsg('Status pengembalian dana manual berhasil ditandai REFUNDED.');
+      } else {
+        setActionMsg('Pesanan berhasil dibatalkan & proses refund/pembatalan gateway dijalankan.');
+      }
+      await fetchOrders();
+    } catch (err: any) {
+      alert(err.message || 'Gagal menjalankan aksi pembayaran.');
+    } finally {
+      setActionOrderId(null);
+    }
+  };
 
   const handleExportCsv = async () => {
     try {
@@ -140,6 +179,34 @@ export default function AdminOrdersPage() {
       </div>
 
       {/* Filter Tabs & Search */}
+      {actionMsg && (
+        <div
+          style={{
+            marginBottom: '1rem',
+            padding: '0.75rem 1rem',
+            borderRadius: 'var(--radius-md)',
+            background: '#ECFDF5',
+            border: '1px solid #A7F3D0',
+            color: '#065F46',
+            fontSize: '0.85rem',
+            fontWeight: 650,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '0.75rem',
+          }}
+        >
+          <span>{actionMsg}</span>
+          <button
+            type="button"
+            onClick={() => setActionMsg(null)}
+            style={{ background: 'none', border: 'none', cursor: 'pointer', fontWeight: 700, color: '#065F46' }}
+          >
+            Tutup
+          </button>
+        </div>
+      )}
+
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', marginBottom: '1.25rem' }}>
         <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
           {[
@@ -150,6 +217,8 @@ export default function AdminOrdersPage() {
             { label: 'Siap Ambil', val: 'READY_FOR_PICKUP' },
             { label: 'Selesai', val: 'COMPLETED' },
             { label: 'Batal', val: 'CANCELLED' },
+            { label: 'Ditolak', val: 'REJECTED' },
+            { label: 'Refund', val: 'REFUNDED' },
           ].map((tab) => (
             <button
               key={tab.val}
@@ -201,20 +270,21 @@ export default function AdminOrdersPage() {
                 <th style={{ padding: '0.75rem 1rem' }}>Pelanggan</th>
                 <th style={{ padding: '0.75rem 1rem' }}>Slot Pickup</th>
                 <th style={{ padding: '0.75rem 1rem' }}>Menu</th>
-                <th style={{ padding: '0.75rem 1rem' }}>Total</th>
+                <th style={{ padding: '0.75rem 1rem' }}>Total & Pembayaran</th>
                 <th style={{ padding: '0.75rem 1rem' }}>Status</th>
+                <th style={{ padding: '0.75rem 1rem' }}>Rekonsiliasi</th>
               </tr>
             </thead>
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: '3rem', color: 'var(--color-text-muted)' }}>
+                  <td colSpan={8} style={{ textAlign: 'center', padding: '3rem', color: 'var(--color-text-muted)' }}>
                     Memuat data transaksi...
                   </td>
                 </tr>
               ) : filteredOrders.length === 0 ? (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: '3rem', color: 'var(--color-text-muted)' }}>
+                  <td colSpan={8} style={{ textAlign: 'center', padding: '3rem', color: 'var(--color-text-muted)' }}>
                     Tidak ada pesanan yang sesuai filter saat ini.
                   </td>
                 </tr>
@@ -223,6 +293,19 @@ export default function AdminOrdersPage() {
                   const slotStr = ord.pickupSlot
                     ? `${formatSlotTime(ord.pickupSlot.startAt)} - ${formatSlotTime(ord.pickupSlot.endAt)}`
                     : '-';
+                  const needsManualRefund =
+                    ord.payment?.status === 'PAID' &&
+                    ['CANCELLED', 'REJECTED'].includes(ord.status);
+                  const hasAnomalyAttempt = Boolean(
+                    ord.payment?.attempts?.some((a: any) =>
+                      /MANUAL_REQUIRED|LATE_PAYMENT_AFTER_CANCEL|ANOMALY/i.test(a.message || '')
+                    )
+                  );
+                  const canSyncXendit =
+                    ord.status === 'PENDING_PAYMENT' &&
+                    ord.payment?.provider === 'XENDIT' &&
+                    Boolean(ord.payment?.transactionReference);
+                  const isBusy = actionOrderId === ord.id;
 
                   return (
                     <tr key={ord.id} style={{ borderBottom: '1px solid var(--color-border)' }}>
@@ -261,16 +344,145 @@ export default function AdminOrdersPage() {
                           {slotStr}
                         </span>
                       </td>
-                      <td style={{ padding: '0.85rem 1rem', maxWidth: '240px' }}>
+                      <td style={{ padding: '0.85rem 1rem', maxWidth: '220px' }}>
                         <div style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {ord.items?.map((i: any) => `${i.quantity}x ${i.menuNameSnapshot}`).join(', ')}
                         </div>
                       </td>
-                      <td style={{ padding: '0.85rem 1rem', fontFamily: 'monospace', fontWeight: 750 }}>
-                        {formatRupiah(ord.total)}
+                      <td style={{ padding: '0.85rem 1rem' }}>
+                        <div style={{ fontFamily: 'monospace', fontWeight: 750 }}>
+                          {formatRupiah(ord.total)}
+                        </div>
+                        <div style={{ fontSize: '0.72rem', color: 'var(--color-text-muted)', marginTop: '0.15rem' }}>
+                          {ord.payment ? (
+                            <>
+                              <span>{ord.payment.channelCode || ord.payment.method || ord.payment.provider}</span>
+                              {' · '}
+                              <strong
+                                style={{
+                                  color:
+                                    ord.payment.status === 'PAID'
+                                      ? 'var(--color-forest)'
+                                      : ord.payment.status === 'REFUNDED'
+                                        ? '#2563EB'
+                                        : ord.payment.status === 'FAILED' || ord.payment.status === 'EXPIRED'
+                                          ? '#DC2626'
+                                          : '#B45309',
+                                }}
+                              >
+                                {ord.payment.status}
+                              </strong>
+                            </>
+                          ) : (
+                            'Belum ada record'
+                          )}
+                        </div>
+                        {(needsManualRefund || hasAnomalyAttempt) && ord.payment?.status !== 'REFUNDED' && (
+                          <div
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '0.25rem',
+                              marginTop: '0.25rem',
+                              fontSize: '0.7rem',
+                              fontWeight: 750,
+                              color: '#B45309',
+                              background: '#FEF3C7',
+                              padding: '0.12rem 0.4rem',
+                              borderRadius: 'var(--radius-sm)',
+                            }}
+                          >
+                            <AlertTriangle size={11} /> Perlu Refund/Cek
+                          </div>
+                        )}
                       </td>
                       <td style={{ padding: '0.85rem 1rem' }}>
                         <OrderStatusBadge status={ord.status} />
+                      </td>
+                      <td style={{ padding: '0.85rem 1rem' }}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', alignItems: 'flex-start' }}>
+                          {canSyncXendit && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handlePaymentAction(ord.id, 'SYNC_GATEWAY')}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '0.25rem',
+                                padding: '0.28rem 0.55rem',
+                                borderRadius: 'var(--radius-sm)',
+                                border: '1px solid #BFDBFE',
+                                background: '#EFF6FF',
+                                color: '#1D4ED8',
+                                fontSize: '0.72rem',
+                                fontWeight: 700,
+                                cursor: isBusy ? 'wait' : 'pointer',
+                              }}
+                            >
+                              <RefreshCw size={12} /> Sync Xendit
+                            </button>
+                          )}
+
+                          {needsManualRefund && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() =>
+                                handlePaymentAction(
+                                  ord.id,
+                                  'MARK_MANUAL_REFUNDED',
+                                  `Konfirmasi bahwa dana pesanan #${ord.orderNumber} (${formatRupiah(ord.total)}) sudah ditransfer/dikembalikan secara manual ke pembeli?`
+                                )
+                              }
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '0.25rem',
+                                padding: '0.28rem 0.55rem',
+                                borderRadius: 'var(--radius-sm)',
+                                border: '1px solid #A7F3D0',
+                                background: '#ECFDF5',
+                                color: '#065F46',
+                                fontSize: '0.72rem',
+                                fontWeight: 700,
+                                cursor: isBusy ? 'wait' : 'pointer',
+                              }}
+                            >
+                              <RotateCcw size={12} /> Tandai Refunded
+                            </button>
+                          )}
+
+                          {['PENDING_PAYMENT', 'PAID'].includes(ord.status) && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() =>
+                                handlePaymentAction(
+                                  ord.id,
+                                  'CANCEL_AND_REFUND',
+                                  `Batalkan pesanan #${ord.orderNumber}? Jika sudah dibayar, sistem akan menjalankan refund ke gateway.`
+                                )
+                              }
+                              style={{
+                                padding: '0.25rem 0.55rem',
+                                borderRadius: 'var(--radius-sm)',
+                                border: '1px solid #FECACA',
+                                background: '#FEF2F2',
+                                color: '#DC2626',
+                                fontSize: '0.72rem',
+                                fontWeight: 700,
+                                cursor: isBusy ? 'wait' : 'pointer',
+                              }}
+                            >
+                              Batalkan
+                            </button>
+                          )}
+
+                          {!canSyncXendit && !needsManualRefund && !['PENDING_PAYMENT', 'PAID'].includes(ord.status) && (
+                            <span style={{ fontSize: '0.72rem', color: 'var(--color-text-muted)' }}>—</span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
