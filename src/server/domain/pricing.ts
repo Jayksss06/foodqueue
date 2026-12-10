@@ -1,5 +1,3 @@
-import { formatRupiah } from '@/lib/utils';
-
 export interface PricingItemInput {
   menuId: string;
   name: string;
@@ -28,6 +26,13 @@ export interface PriceCheckResult {
 export class Pricing {
   public static readonly DEFAULT_SERVICE_FEE = 1000;
 
+  private static readonly rupiahFormatter = new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+  });
+
   /**
    * Menghitung subtotal, fee, dan total dalam mata uang Rupiah integer.
    */
@@ -35,6 +40,10 @@ export class Pricing {
     items: { price: number; quantity: number }[],
     serviceFee: number = Pricing.DEFAULT_SERVICE_FEE
   ): PricingTotals {
+    if (!items || items.length === 0) {
+      throw new Error('CART_EMPTY: Daftar item pesanan tidak boleh kosong.');
+    }
+
     let subtotal = 0;
     let itemCount = 0;
 
@@ -96,6 +105,6 @@ export class Pricing {
    * Format angka integer rupiah menjadi format tampilan standar Indonesia, contoh: "Rp 25.000"
    */
   public static formatRupiah(amount: number): string {
-    return formatRupiah(amount);
+    return this.rupiahFormatter.format(amount);
   }
 }

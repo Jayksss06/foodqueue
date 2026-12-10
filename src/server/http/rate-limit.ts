@@ -107,6 +107,13 @@ export function checkMemoryRateLimit(
   };
 }
 
+const UPSTASH_ATOMIC_RATE_LIMIT_LUA =
+  "local current = redis.call('INCR', KEYS[1]); " +
+  "if current == 1 then redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[1])); end; " +
+  "local ttl = redis.call('PTTL', KEYS[1]); " +
+  "if ttl < 0 then redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[1])); ttl = tonumber(ARGV[1]); end; " +
+  "return {current, ttl}";
+
 async function checkUpstashRateLimit(
   key: string,
   limit: number,
@@ -125,24 +132,27 @@ async function checkUpstashRateLimit(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify([
-        ['INCR', key],
-        ['PTTL', key],
+        ['EVAL', UPSTASH_ATOMIC_RATE_LIMIT_LUA, '1', key, String(windowMs)],
       ]),
       signal: AbortSignal.timeout(2500),
     });
 
     if (!res.ok) return null;
-    const data = (await res.json()) as Array<{ result?: number }>;
-    const count = Number(data?.[0]?.result ?? 1);
-    let ttlMs = Number(data?.[1]?.result ?? -1);
+    const data = (await res.json()) as Array<{ result?: [number, number] | number }>;
+    const rawResult = data?.[0]?.result;
+    let count: number;
+    let ttlMs: number;
 
-    if (count === 1 || ttlMs < 0) {
+    if (Array.isArray(rawResult)) {
+      count = Number(rawResult[0] ?? 1);
+      ttlMs = Number(rawResult[1] ?? windowMs);
+    } else {
+      count = Number(rawResult ?? 1);
+      ttlMs = Number((data?.[1]?.result as number | undefined) ?? windowMs);
+    }
+
+    if (ttlMs < 0) {
       ttlMs = windowMs;
-      await fetch(`${url.replace(/\/+$/, '')}/pexpire/${encodeURIComponent(key)}/${windowMs}`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(2000),
-      }).catch(() => {});
     }
 
     const nowMs = Date.now();

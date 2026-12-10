@@ -64,13 +64,13 @@ describe('Hybrid Rate Limiter (P1.1)', () => {
     expect(json.error?.message).toBe('Terlalu cepat');
   });
 
-  it('uses Upstash REST pipeline when configured and falls back safely to memory on network error', async () => {
+  it('uses single atomic Upstash Lua EVAL pipeline (no extra PEXPIRE roundtrip) and falls back safely to memory on network error', async () => {
     process.env.UPSTASH_REDIS_REST_URL = 'https://example-redis.upstash.io';
     process.env.UPSTASH_REDIS_REST_TOKEN = 'test-token';
 
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
       ok: true,
-      json: async () => [{ result: 2 }, { result: 45_000 }],
+      json: async () => [{ result: [1, 60_000] }],
     } as Response);
 
     const upstashRes = await checkRateLimit('ip-1', {
@@ -78,10 +78,15 @@ describe('Hybrid Rate Limiter (P1.1)', () => {
       limit: 5,
       windowSeconds: 60,
     });
+    // Single atomic HTTP roundtrip even on count === 1 (INCR + PEXPIRE inside Lua EVAL)
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, init] = fetchMock.mock.calls[0];
+    const body = JSON.parse(String(init?.body));
+    expect(body[0][0]).toBe('EVAL');
+    expect(body[0][1]).toContain('PEXPIRE');
     expect(upstashRes.backend).toBe('upstash');
     expect(upstashRes.allowed).toBe(true);
-    expect(upstashRes.remaining).toBe(3);
+    expect(upstashRes.remaining).toBe(4);
 
     // Simulate Upstash outage -> graceful fallback to memory limiter
     vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('network timeout'));

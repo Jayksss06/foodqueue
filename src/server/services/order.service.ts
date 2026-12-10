@@ -12,20 +12,54 @@ import { getPaymentProviderByName } from '../providers/payment/payment-provider.
 export class OrderService {
   public static readonly PAYMENT_TIMEOUT_MINUTES = 15;
   public static readonly MAX_ACTIVE_UNPAID_ORDERS = 3;
+  private static orderSeqInitialized = false;
 
   /**
-   * Membuat nomor pesanan unik berurutan per tahun: FQ-2026-00001
+   * Memastikan PostgreSQL SEQUENCE non-blokir `order_number_seq` tersedia dan tersinkronisasi
+   * di atas nomor pesanan tertinggi yang sudah ada agar tidak pernah terjadi tabrakan unique key.
+   */
+  private static async ensureOrderNumberSequence(): Promise<void> {
+    if (this.orderSeqInitialized) return;
+
+    await prisma.$executeRawUnsafe(`
+      DO $$
+      DECLARE
+        max_existing BIGINT;
+        seq_val BIGINT;
+        seq_called BOOLEAN;
+      BEGIN
+        CREATE SEQUENCE IF NOT EXISTS "order_number_seq" START WITH 1 INCREMENT BY 1;
+        SELECT GREATEST(
+          COALESCE((SELECT MAX("last_value") FROM "order_counters"), 0),
+          COALESCE((
+            SELECT MAX(CAST(split_part("order_number", '-', 3) AS BIGINT))
+            FROM "orders"
+            WHERE "order_number" ~ '^FQ-[0-9]{4}-[0-9]+$'
+          ), 0)
+        ) INTO max_existing;
+        SELECT last_value, is_called INTO seq_val, seq_called FROM "order_number_seq";
+        IF max_existing > 0 AND (NOT seq_called OR seq_val < max_existing) THEN
+          PERFORM setval('order_number_seq', max_existing, true);
+        END IF;
+      END $$;
+    `);
+
+    this.orderSeqInitialized = true;
+  }
+
+  /**
+   * Membuat nomor pesanan unik non-blokir menggunakan PostgreSQL SEQUENCE: FQ-2026-00001
+   * Menghilangkan hot-row lock contention pada tabel order_counters antar transaksi checkout paralel.
    */
   private static async getNextOrderNumber(tx: any): Promise<string> {
     const currentYear = new Date().getFullYear();
 
-    const counter = await tx.orderCounter.upsert({
-      where: { year: currentYear },
-      create: { year: currentYear, lastValue: 1 },
-      update: { lastValue: { increment: 1 } },
-    });
+    const rows = await tx.$queryRaw<Array<{ nextval: bigint | number | string }>>`
+      SELECT nextval('order_number_seq') AS nextval
+    `;
 
-    const paddedNumber = counter.lastValue.toString().padStart(5, '0');
+    const nextSeq = Number(rows[0]?.nextval ?? 1);
+    const paddedNumber = nextSeq.toString().padStart(5, '0');
     return `FQ-${currentYear}-${paddedNumber}`;
   }
 
@@ -79,25 +113,37 @@ export class OrderService {
       }
     }
 
-    // 1c. Database-backed Anti-Spam Guard: batasi pesanan PENDING_PAYMENT aktif per user/nomor WA
-    const activeUnpaidWhere = user && !isGuestOrder
-      ? { userId: user.id, status: 'PENDING_PAYMENT' as const, expiresAt: { gt: new Date() } }
-      : {
-          isGuest: true,
-          guestPhone: input.guestPhone!.trim(),
-          status: 'PENDING_PAYMENT' as const,
-          expiresAt: { gt: new Date() },
-        };
-    const activeUnpaidCount = await prisma.order.count({ where: activeUnpaidWhere });
-    if (activeUnpaidCount >= this.MAX_ACTIVE_UNPAID_ORDERS) {
-      throw new Error(
-        `TOO_MANY_PENDING_ORDERS: Anda masih memiliki ${activeUnpaidCount} pesanan yang menunggu pembayaran. Selesaikan atau batalkan pesanan sebelumnya terlebih dahulu.`
-      );
-    }
+    // Pastikan PostgreSQL sequence non-blokir tersedia sebelum membuka transaksi checkout
+    await this.ensureOrderNumberSequence();
 
-    // 2. Jalankan transaksi atomik untuk reservasi stok, kapasitas slot, dan pembuatan order
+    // 2. Jalankan transaksi atomik untuk anti-spam guard, reservasi stok, kapasitas slot, dan pembuatan order
     return await prisma.$transaction(
       async (tx) => {
+        // 1c. Database-backed Anti-Spam Guard di dalam transaksi ACID dengan transaction-scoped advisory lock
+        // agar beberapa request checkout paralel dengan idempotencyKey berbeda tidak menembus batas 3 unpaid order.
+        const antiSpamLockKey =
+          user && !isGuestOrder
+            ? `checkout:unpaid:user:${user.id}`
+            : `checkout:unpaid:guest:${input.guestPhone!.trim()}`;
+
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${antiSpamLockKey}))`;
+
+        const activeUnpaidWhere =
+          user && !isGuestOrder
+            ? { userId: user.id, status: 'PENDING_PAYMENT' as const, expiresAt: { gt: new Date() } }
+            : {
+                isGuest: true,
+                guestPhone: input.guestPhone!.trim(),
+                status: 'PENDING_PAYMENT' as const,
+                expiresAt: { gt: new Date() },
+              };
+        const activeUnpaidCount = await tx.order.count({ where: activeUnpaidWhere });
+        if (activeUnpaidCount >= this.MAX_ACTIVE_UNPAID_ORDERS) {
+          throw new Error(
+            `TOO_MANY_PENDING_ORDERS: Anda masih memiliki ${activeUnpaidCount} pesanan yang menunggu pembayaran. Selesaikan atau batalkan pesanan sebelumnya terlebih dahulu.`
+          );
+        }
+
         let tenantId: string;
         const itemsToOrder: Array<{
           menuId: string;
@@ -136,6 +182,12 @@ export class OrderService {
           cartIdToClean = cart.id;
 
           for (const item of cart.items) {
+            if (item.menu.deletedAt !== null) {
+              throw new Error(
+                `MENU_NOT_FOUND: Menu ${item.menu.name} tidak ditemukan atau sudah dihapus.`
+              );
+            }
+
             if (item.priceSnapshot !== item.menu.price) {
               await tx.cartItem.update({
                 where: { id: item.id },
@@ -217,6 +269,9 @@ export class OrderService {
           );
         }
 
+        // Urutkan item berdasarkan menuId secara ascending untuk mencegah deadlock (40P01) antar transaksi multi-item
+        itemsToOrder.sort((a, b) => a.menuId.localeCompare(b.menuId));
+
         // A. RESERVASI STOK ATOMIK (BR-03)
         for (const item of itemsToOrder) {
           const updatedRows = await tx.$executeRaw`
@@ -224,6 +279,7 @@ export class OrderService {
             SET "stock" = "stock" - ${item.quantity}
             WHERE "id" = ${item.menuId}
               AND "status" = 'AVAILABLE'
+              AND "deleted_at" IS NULL
               AND "stock" >= ${item.quantity}
           `;
 

@@ -35,6 +35,7 @@ interface StoredPaymentData {
   deeplinkUrl?: string;
   instructions?: string[];
   expiresAt?: string;
+  customerPhone?: string;
 }
 
 export class PaymentService {
@@ -108,7 +109,16 @@ export class PaymentService {
     const existingPayment = order.payment;
     const storedData = (existingPayment?.paymentData || null) as StoredPaymentData | null;
 
-    // Reuse active payment request agar refresh halaman tidak membuat charge ganda di Xendit
+    // Reuse active payment request agar refresh halaman tidak membuat charge ganda di Xendit.
+    // Untuk OVO, hanya buat charge baru bila nomor HP yang dikirim berbeda dari nomor HP tagihan aktif.
+    const isOvoPhoneChanged =
+      resolvedChannelCode === 'OVO' &&
+      Boolean(
+        options?.customerPhone &&
+          storedData?.customerPhone &&
+          options.customerPhone.trim() !== storedData.customerPhone
+      );
+
     const canReuseExisting =
       !options?.forceRefresh &&
       existingPayment &&
@@ -119,8 +129,7 @@ export class PaymentService {
       Boolean(existingPayment.transactionReference) &&
       Boolean(storedData) &&
       (!existingPayment.expiresAt || existingPayment.expiresAt > now) &&
-      // Untuk OVO yang mengubah nomor HP, buat charge baru jika forceRefresh atau belum ada data
-      (resolvedChannelCode !== 'OVO' || !options?.customerPhone);
+      !isOvoPhoneChanged;
 
     if (canReuseExisting && existingPayment && storedData) {
       const qrImageDataUrl = storedData.qrPayload
@@ -211,6 +220,7 @@ export class PaymentService {
       deeplinkUrl: charge.deeplinkUrl,
       instructions: charge.instructions,
       expiresAt: charge.expiresAt,
+      customerPhone: customerPhone || undefined,
     };
 
     const payment = await prisma.payment.upsert({
@@ -518,10 +528,16 @@ export class PaymentService {
           );
         }
 
+        const supersededTransactionReference =
+          event.paymentRequestId && event.paymentRequestId !== payment.transactionReference
+            ? event.paymentRequestId
+            : undefined;
+
         const settled = await this.settleOrderPayment({
           paymentId: payment.id,
           orderId: payment.orderId,
           gatewayPaymentId: event.gatewayPaymentId,
+          transactionReference: supersededTransactionReference,
           providerEventId: event.eventId,
           channelCode: event.channelCode || payment.channelCode,
           note: `Pembayaran ${getChannelLabel(event.channelCode || payment.channelCode, payment.method)} berhasil diverifikasi via webhook Xendit.`,
@@ -694,6 +710,7 @@ export class PaymentService {
     paymentId: string;
     orderId: string;
     gatewayPaymentId?: string;
+    transactionReference?: string;
     providerEventId: string;
     channelCode?: string | null;
     note: string;
@@ -711,6 +728,9 @@ export class PaymentService {
         status: 'PAID',
         paidAt: now,
         ...(params.gatewayPaymentId ? { gatewayPaymentId: params.gatewayPaymentId } : {}),
+        ...(params.transactionReference
+          ? { transactionReference: params.transactionReference }
+          : {}),
         ...(params.channelCode ? { channelCode: params.channelCode } : {}),
       },
     });

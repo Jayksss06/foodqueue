@@ -15,6 +15,10 @@ describe('Pricing Domain Unit Tests', () => {
     expect(result.itemCount).toBe(3);
   });
 
+  it('should reject empty items array so service fee is not charged on empty orders', () => {
+    expect(() => Pricing.calculateTotals([], 1000)).toThrow(/CART_EMPTY/);
+  });
+
   it('should reject invalid item prices or quantities', () => {
     expect(() =>
       Pricing.calculateTotals([{ price: -5000, quantity: 1 }])

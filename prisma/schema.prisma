@@ -415,6 +415,9 @@ model SystemSetting {
   @@map("system_settings")
 }
 
+// Legacy table retained for historical compatibility.
+// Active non-blocking order numbering uses PostgreSQL SEQUENCE `order_number_seq`
+// (`SELECT nextval('order_number_seq')`) to eliminate hot-row lock contention during checkout.
 model OrderCounter {
   year      Int @id
   lastValue Int @default(0) @map("last_value")

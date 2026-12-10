@@ -705,3 +705,344 @@ describe('P0 Hardening: Webhook P2002 Idempotency, Refund Order Sync & Atomic CA
     expect(finalOrder.status).toBe('REFUNDED');
   });
 });
+
+describe('P1 Hardening: OVO Charge Reuse, Superseded PAID Sync & Checkout Concurrency', () => {
+  it('reuses active OVO charge when customerPhone is unchanged and creates a new charge when phone changes', async () => {
+    process.env.PAYMENT_PROVIDER = 'XENDIT';
+    process.env.XENDIT_SECRET_KEY = 'xnd_development_test_key';
+    process.env.XENDIT_WEBHOOK_TOKEN = 'secret-webhook-token';
+
+    const { prisma } = await import('@/lib/prisma');
+    const { PaymentService } = await import('@/server/services/payment.service');
+    const { SystemSettingService } = await import('@/server/services/system-setting.service');
+    const factory = await import('@/server/providers/payment/payment-provider.factory');
+
+    const futureExpiry = new Date(Date.now() + 10 * 60_000);
+    const baseOrder = {
+      id: 'ord-ovo-1',
+      orderNumber: 'FQ-2026-00201',
+      userId: 'cust-ovo-1',
+      isGuest: false,
+      guestToken: null,
+      guestName: null,
+      guestPhone: null,
+      status: 'PENDING_PAYMENT',
+      total: 25000,
+      expiresAt: futureExpiry,
+      tenant: { id: 'ten-1', name: 'Kantin A', ownerId: 'owner-1' },
+      user: { phone: '081377770002' },
+      payment: {
+        id: 'pay-ovo-1',
+        orderId: 'ord-ovo-1',
+        amount: 25000,
+        method: 'EWALLET',
+        channelCode: 'OVO',
+        provider: 'XENDIT',
+        status: 'PENDING',
+        transactionReference: 'pr-ovo-existing-1',
+        externalReference: 'FQ-2026-00201-OVO-AAA111',
+        expiresAt: futureExpiry,
+        paymentData: {
+          checkoutUrl: 'https://checkout.xendit.co/web/ovo-existing',
+          instructions: ['Buka aplikasi OVO'],
+          expiresAt: futureExpiry.toISOString(),
+          customerPhone: '081377770002',
+        },
+      },
+    };
+
+    const userSession = {
+      id: 'cust-ovo-1',
+      name: 'Budi',
+      email: 'budi@kampus.ac.id',
+      role: 'CUSTOMER' as const,
+      status: 'ACTIVE' as const,
+      sessionVersion: 0,
+    };
+
+    const createChargeMock = vi.fn().mockResolvedValue({
+      transactionReference: 'pr-ovo-new-2',
+      externalReference: 'FQ-2026-00201-OVO-BBB222',
+      provider: 'XENDIT',
+      channelCode: 'OVO',
+      status: 'PENDING',
+      checkoutUrl: 'https://checkout.xendit.co/web/ovo-new',
+      expiresAt: futureExpiry.toISOString(),
+      instructions: ['Buka aplikasi OVO baru'],
+    });
+    const cancelChargeMock = vi.fn().mockResolvedValue(undefined);
+
+    vi.spyOn(factory, 'getActivePaymentProvider').mockReturnValue({
+      name: 'XENDIT',
+      createCharge: createChargeMock,
+      cancelCharge: cancelChargeMock,
+    } as any);
+    vi.spyOn(factory, 'getPaymentProviderByName').mockReturnValue({
+      name: 'XENDIT',
+      cancelCharge: cancelChargeMock,
+    } as any);
+    vi.spyOn(SystemSettingService, 'getSettings').mockResolvedValue({
+      platformFee: 1000,
+      paymentExpiryMinutes: 15,
+      slotDurationMinutes: 15,
+      maintenanceMode: false,
+    } as any);
+
+    // 1. Refresh dengan nomor HP yang sama -> HARUS me-reuse charge OVO aktif
+    vi.spyOn(prisma.order, 'findUnique').mockResolvedValueOnce(baseOrder as any);
+    const reusedRes = await PaymentService.initiatePayment(userSession, 'ord-ovo-1', 'EWALLET', {
+      channelCode: 'OVO',
+      customerPhone: ' 081377770002 ',
+    });
+
+    expect(reusedRes.reused).toBe(true);
+    expect(reusedRes.charge.transactionReference).toBe('pr-ovo-existing-1');
+    expect(createChargeMock).not.toHaveBeenCalled();
+
+    // 2. Mengirim nomor HP berbeda -> HARUS membatalkan charge lama & membuat charge baru dengan customerPhone tersimpan
+    vi.spyOn(prisma.order, 'findUnique').mockResolvedValueOnce(baseOrder as any);
+    const upsertSpy = vi.spyOn(prisma.payment, 'upsert').mockResolvedValueOnce({
+      ...baseOrder.payment,
+      transactionReference: 'pr-ovo-new-2',
+    } as any);
+    vi.spyOn(prisma.paymentAttempt, 'create').mockResolvedValueOnce({ id: 'att-ovo-2' } as any);
+
+    const refreshedRes = await PaymentService.initiatePayment(userSession, 'ord-ovo-1', 'EWALLET', {
+      channelCode: 'OVO',
+      customerPhone: '081988887777',
+    });
+
+    expect(refreshedRes.reused).toBe(false);
+    expect(cancelChargeMock).toHaveBeenCalledWith('pr-ovo-existing-1');
+    expect(createChargeMock).toHaveBeenCalledTimes(1);
+    expect(upsertSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        update: expect.objectContaining({
+          paymentData: expect.objectContaining({
+            customerPhone: '081988887777',
+          }),
+        }),
+      })
+    );
+  });
+
+  it('syncs transactionReference and channelCode when PAID webhook arrives for a superseded charge', async () => {
+    process.env.XENDIT_SECRET_KEY = 'xnd_development_test_key';
+    process.env.XENDIT_WEBHOOK_TOKEN = 'secret-webhook-token';
+
+    const { prisma } = await import('@/lib/prisma');
+    const { PaymentService } = await import('@/server/services/payment.service');
+    const { OrderService } = await import('@/server/services/order.service');
+    const { NotificationService } = await import('@/server/services/notification.service');
+
+    vi.spyOn(prisma.payment, 'findFirst').mockResolvedValueOnce({
+      id: 'pay-sup-1',
+      orderId: 'ord-sup-1',
+      amount: 39000,
+      method: 'VIRTUAL_ACCOUNT',
+      channelCode: 'BCA_VIRTUAL_ACCOUNT',
+      status: 'PENDING',
+      transactionReference: 'pr-new-va-222',
+      order: {
+        id: 'ord-sup-1',
+        orderNumber: 'FQ-2026-00202',
+        status: 'PENDING_PAYMENT',
+        total: 39000,
+        tenant: { id: 'ten-1', name: 'Kantin A', ownerId: 'owner-1' },
+      },
+    } as any);
+    vi.spyOn(prisma.paymentAttempt, 'findFirst').mockResolvedValueOnce(null);
+    const updateManySpy = vi.spyOn(prisma.payment, 'updateMany').mockResolvedValueOnce({ count: 1 } as any);
+    vi.spyOn(prisma.order, 'findUnique').mockResolvedValueOnce({
+      id: 'ord-sup-1',
+      orderNumber: 'FQ-2026-00202',
+      status: 'PENDING_PAYMENT',
+      total: 39000,
+      payment: { id: 'pay-sup-1', method: 'QRIS', channelCode: 'QRIS' },
+      tenant: { id: 'ten-1', name: 'Kantin A', ownerId: 'owner-1' },
+    } as any);
+    vi.spyOn(prisma.paymentAttempt, 'create').mockResolvedValueOnce({ id: 'att-sup-1' } as any);
+    vi.spyOn(OrderService, 'changeOrderStatus').mockResolvedValueOnce({ id: 'ord-sup-1', status: 'PAID' } as any);
+    vi.spyOn(NotificationService, 'createNotification').mockResolvedValueOnce({} as any);
+
+    const res = await PaymentService.handleXenditWebhook(
+      {
+        event: 'payment.capture',
+        data: {
+          payment_id: 'py-old-qris-1',
+          payment_request_id: 'pr-old-qris-111',
+          reference_id: 'FQ-2026-00202-QRIS-OLD',
+          request_amount: 39000,
+          channel_code: 'QRIS',
+          status: 'SUCCEEDED',
+          captures: [{ capture_id: 'cptr-sup-1', capture_amount: 39000 }],
+          metadata: { order_id: 'ord-sup-1' },
+        },
+      },
+      'secret-webhook-token'
+    );
+
+    expect(res.processed).toBe(true);
+    expect(updateManySpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'pay-sup-1', status: { not: 'PAID' } },
+        data: expect.objectContaining({
+          status: 'PAID',
+          transactionReference: 'pr-old-qris-111',
+          channelCode: 'QRIS',
+        }),
+      })
+    );
+  });
+
+  it('rejects soft-deleted menu in registered user cart and acquires advisory lock inside createOrder transaction', async () => {
+    const { prisma } = await import('@/lib/prisma');
+    const { OrderService } = await import('@/server/services/order.service');
+    const { SystemSettingService } = await import('@/server/services/system-setting.service');
+
+    vi.spyOn(prisma.order, 'findUnique').mockResolvedValueOnce(null);
+    vi.spyOn(SystemSettingService, 'getSettings').mockResolvedValueOnce({
+      platformFee: 1000,
+      paymentExpiryMinutes: 15,
+      slotDurationMinutes: 15,
+      maintenanceMode: false,
+    } as any);
+    vi.spyOn(prisma, '$executeRawUnsafe').mockResolvedValueOnce(0 as any);
+
+    const executeRawMock = vi.fn().mockResolvedValue(1);
+    const mockTx = {
+      $executeRaw: executeRawMock,
+      order: { count: vi.fn().mockResolvedValueOnce(0) },
+      cart: {
+        findUnique: vi.fn().mockResolvedValueOnce({
+          id: 'cart-1',
+          tenantId: 'ten-1',
+          tenant: { id: 'ten-1', status: 'ACTIVE', isAcceptingOrders: true },
+          items: [
+            {
+              id: 'ci-1',
+              menuId: 'menu-deleted',
+              quantity: 1,
+              priceSnapshot: 15000,
+              menu: {
+                id: 'menu-deleted',
+                name: 'Bakso Lama',
+                price: 15000,
+                preparationTime: 10,
+                deletedAt: new Date('2026-10-01T00:00:00Z'),
+              },
+            },
+          ],
+        }),
+      },
+    };
+    vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(mockTx));
+
+    await expect(
+      OrderService.createOrder(
+        {
+          id: 'user-1',
+          name: 'Rina',
+          email: 'rina@kampus.ac.id',
+          role: 'CUSTOMER',
+          status: 'ACTIVE',
+          sessionVersion: 0,
+        },
+        {
+          pickupSlotId: 'slot-1',
+          idempotencyKey: 'idem-deleted-menu-1',
+        }
+      )
+    ).rejects.toThrow(/MENU_NOT_FOUND/);
+
+    expect(executeRawMock).toHaveBeenCalledTimes(1);
+    expect(mockTx.order.count).toHaveBeenCalledTimes(1);
+  });
+
+  it('sorts items ascending by menuId, enforces deleted_at IS NULL, and uses order_number_seq in createOrder', async () => {
+    const { prisma } = await import('@/lib/prisma');
+    const { OrderService } = await import('@/server/services/order.service');
+    const { PickupSlotService } = await import('@/server/services/pickup-slot.service');
+    const { SystemSettingService } = await import('@/server/services/system-setting.service');
+
+    vi.spyOn(prisma.order, 'findUnique').mockResolvedValueOnce(null);
+    vi.spyOn(SystemSettingService, 'getSettings').mockResolvedValueOnce({
+      platformFee: 1000,
+      paymentExpiryMinutes: 15,
+      slotDurationMinutes: 15,
+      maintenanceMode: false,
+    } as any);
+    vi.spyOn(prisma, '$executeRawUnsafe').mockResolvedValueOnce(0 as any);
+    vi.spyOn(PickupSlotService, 'reserveSlot').mockResolvedValueOnce(undefined);
+
+    const updateCalls: Array<{ sql: string; values: unknown[] }> = [];
+    const executeRawMock = vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      updateCalls.push({ sql: strings.join('?'), values });
+      return 1;
+    });
+    const queryRawMock = vi.fn().mockResolvedValueOnce([{ nextval: BigInt(42) }]);
+
+    const mockTx = {
+      $executeRaw: executeRawMock,
+      $queryRaw: queryRawMock,
+      order: {
+        count: vi.fn().mockResolvedValueOnce(0),
+        findUnique: vi.fn().mockResolvedValueOnce(null),
+        create: vi.fn().mockImplementationOnce(async ({ data }: any) => ({ id: 'ord-seq-1', ...data })),
+      },
+      menu: {
+        findMany: vi.fn().mockResolvedValueOnce([
+          {
+            id: 'menu-z',
+            tenantId: 'ten-1',
+            name: 'Menu Z',
+            price: 12000,
+            preparationTime: 10,
+            tenant: { id: 'ten-1', status: 'ACTIVE', isAcceptingOrders: true },
+          },
+          {
+            id: 'menu-a',
+            tenantId: 'ten-1',
+            name: 'Menu A',
+            price: 15000,
+            preparationTime: 10,
+            tenant: { id: 'ten-1', status: 'ACTIVE', isAcceptingOrders: true },
+          },
+        ]),
+      },
+      pickupSlot: {
+        findUnique: vi.fn().mockResolvedValueOnce({
+          id: 'slot-future',
+          tenantId: 'ten-1',
+          status: 'OPEN',
+          startAt: new Date(Date.now() + 30 * 60_000),
+        }),
+      },
+      orderItem: { createMany: vi.fn().mockResolvedValueOnce({ count: 2 }) },
+      payment: { create: vi.fn().mockResolvedValueOnce({ id: 'pay-seq-1' }) },
+      orderStatusLog: { create: vi.fn().mockResolvedValueOnce({ id: 'log-seq-1' }) },
+    };
+    vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(mockTx));
+
+    const order = await OrderService.createOrder(null, {
+      pickupSlotId: 'slot-future',
+      idempotencyKey: 'idem-seq-order-1',
+      isGuest: true,
+      guestName: 'Andi Tamu',
+      guestPhone: '081234567890',
+      // Deliberately unsorted descending order: menu-z before menu-a
+      guestItems: [
+        { menuId: 'menu-z', quantity: 1 },
+        { menuId: 'menu-a', quantity: 2 },
+      ],
+    });
+
+    // Call 0 = pg_advisory_xact_lock, Call 1 = menu-a, Call 2 = menu-z
+    expect(updateCalls[0].sql).toContain('pg_advisory_xact_lock');
+    expect(updateCalls[1].sql).toContain('AND "deleted_at" IS NULL');
+    expect(updateCalls[1].values).toContain('menu-a');
+    expect(updateCalls[2].values).toContain('menu-z');
+    expect(queryRawMock).toHaveBeenCalledTimes(1);
+    expect(order.orderNumber).toMatch(/^FQ-\d{4}-00042$/);
+  });
+});
