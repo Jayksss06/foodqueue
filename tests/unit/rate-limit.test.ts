@@ -94,15 +94,33 @@ describe('Hybrid Rate Limiter (P1.1)', () => {
     expect(fallbackRes.allowed).toBe(true);
   });
 
-  it('extracts first hop IP from x-forwarded-for or falls back to x-real-ip', () => {
-    const req1 = new NextRequest('https://foodqueue-putd.vercel.app/api/orders', {
+  it('prioritizes trusted edge proxy headers (x-vercel-forwarded-for > x-real-ip > x-forwarded-for) to prevent IP spoofing', () => {
+    // x-vercel-forwarded-for must win over spoofed x-forwarded-for and x-real-ip
+    const reqVercel = new NextRequest('https://foodqueue-putd.vercel.app/api/orders', {
+      headers: {
+        'x-vercel-forwarded-for': '203.0.113.50, 10.0.0.2',
+        'x-real-ip': '198.51.100.7',
+        'x-forwarded-for': '192.0.2.99, 10.0.0.1',
+      },
+    });
+    expect(getClientIp(reqVercel)).toBe('203.0.113.50');
+
+    // x-real-ip must win over x-forwarded-for when x-vercel-forwarded-for is absent
+    const reqRealIp = new NextRequest('https://foodqueue-putd.vercel.app/api/orders', {
+      headers: {
+        'x-real-ip': '198.51.100.7',
+        'x-forwarded-for': '192.0.2.99, 10.0.0.1',
+      },
+    });
+    expect(getClientIp(reqRealIp)).toBe('198.51.100.7');
+
+    // Fallback to first hop of x-forwarded-for when neither trusted header is present
+    const reqForwarded = new NextRequest('https://foodqueue-putd.vercel.app/api/orders', {
       headers: { 'x-forwarded-for': '203.0.113.10, 10.0.0.1' },
     });
-    expect(getClientIp(req1)).toBe('203.0.113.10');
+    expect(getClientIp(reqForwarded)).toBe('203.0.113.10');
 
-    const req2 = new NextRequest('https://foodqueue-putd.vercel.app/api/orders', {
-      headers: { 'x-real-ip': '198.51.100.7' },
-    });
-    expect(getClientIp(req2)).toBe('198.51.100.7');
+    const reqEmpty = new NextRequest('https://foodqueue-putd.vercel.app/api/orders');
+    expect(getClientIp(reqEmpty)).toBe('unknown-ip');
   });
 });

@@ -374,7 +374,7 @@ export class OrderService {
       targetStatus === 'CANCELLED' &&
       Boolean(order.payment && order.payment.status === 'PENDING');
 
-    const updatedOrder = await prisma.$transaction(async (tx) => {
+    let updatedOrder = await prisma.$transaction(async (tx) => {
       const updateData: any = {
         status: targetStatus,
       };
@@ -389,9 +389,20 @@ export class OrderService {
         if (note) updateData.cancelReason = note;
       }
 
-      const nextOrder = await tx.order.update({
-        where: { id: order.id },
+      const updated = await tx.order.updateMany({
+        where: {
+          id: order.id,
+          status: order.status,
+        },
         data: updateData,
+      });
+
+      if (updated.count === 0) {
+        throw new Error('CONFLICT: Status pesanan telah berubah oleh proses lain.');
+      }
+
+      const nextOrder = await tx.order.findUniqueOrThrow({
+        where: { id: order.id },
       });
 
       // Tandai payment unpaid sebagai EXPIRED / FAILED saat order dibatalkan sebelum dibayar
@@ -517,6 +528,13 @@ export class OrderService {
               refundedAt: new Date(),
             },
           });
+
+          updatedOrder = await OrderService.changeOrderStatus(
+            { id: 'SYSTEM', role: 'SYSTEM' },
+            order.id,
+            'REFUNDED',
+            `Refund otomatis berhasil (${refundResult.refundId || 'gateway'}): ${refundResult.message}`
+          );
         } else if (refundResult.status === 'MANUAL_REQUIRED' || refundResult.status === 'FAILED') {
           const admins = await prisma.user.findMany({
             where: { role: 'ADMIN', status: 'ACTIVE' },

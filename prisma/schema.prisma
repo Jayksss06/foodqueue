@@ -305,6 +305,7 @@ model OrderItem {
   order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
   menu  Menu  @relation(fields: [menuId], references: [id])
 
+  @@index([orderId])
   @@index([menuId])
   @@map("order_items")
 }
@@ -350,7 +351,7 @@ model PaymentAttempt {
   payment Payment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
 
   @@index([paymentId, createdAt])
-  @@index([providerEventId])
+  @@unique([paymentId, providerEventId])
   @@map("payment_attempts")
 }
 

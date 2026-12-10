@@ -47,12 +47,49 @@ export class SlotPolicy {
   public static readonly DEFAULT_SLOT_DURATION_MINUTES = 15;
   public static readonly DEFAULT_MAX_ORDERS_PER_SLOT = 10;
   public static readonly DEFAULT_BOOKING_DAYS_AHEAD = 2;
+  public static readonly TIMEZONE = 'Asia/Jakarta';
+  private static readonly JAKARTA_OFFSET = '+07:00';
+
+  private static readonly jakartaTimeFormatter = new Intl.DateTimeFormat('en-GB', {
+    timeZone: SlotPolicy.TIMEZONE,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  });
+
+  private static readonly jakartaDateFormatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: SlotPolicy.TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
 
   /**
    * Helper format 2 digit pad
    */
   private static pad2(n: number): string {
     return n.toString().padStart(2, '0');
+  }
+
+  /**
+   * Format Date menjadi label jam "HH:mm" pada zona waktu Asia/Jakarta (WIB)
+   */
+  public static formatTimeInJakarta(date: Date): string {
+    const parts = this.jakartaTimeFormatter.formatToParts(date);
+    const hour = parts.find((p) => p.type === 'hour')?.value ?? '00';
+    const minute = parts.find((p) => p.type === 'minute')?.value ?? '00';
+    return `${hour}:${minute}`;
+  }
+
+  /**
+   * Format Date menjadi tanggal "YYYY-MM-DD" pada zona waktu Asia/Jakarta (WIB)
+   */
+  public static formatDateInJakarta(date: Date): string {
+    const parts = this.jakartaDateFormatter.formatToParts(date);
+    const year = parts.find((p) => p.type === 'year')?.value ?? '1970';
+    const month = parts.find((p) => p.type === 'month')?.value ?? '01';
+    const day = parts.find((p) => p.type === 'day')?.value ?? '01';
+    return `${year}-${month}-${day}`;
   }
 
   /**
@@ -92,7 +129,6 @@ export class SlotPolicy {
     }
 
     const slots: GeneratedSlotDef[] = [];
-    const [year, month, day] = dateStr.split('-').map((v) => parseInt(v, 10));
 
     for (let current = startMinutes; current + slotDurationMinutes <= endMinutes; current += slotDurationMinutes) {
       const next = current + slotDurationMinutes;
@@ -101,8 +137,15 @@ export class SlotPolicy {
       const endH = Math.floor(next / 60);
       const endM = next % 60;
 
-      const startAt = new Date(year, month - 1, day, startH, startM, 0, 0);
-      const endAt = new Date(year, month - 1, day, endH, endM, 0, 0);
+      const startAt = new Date(
+        `${dateStr}T${this.pad2(startH)}:${this.pad2(startM)}:00${this.JAKARTA_OFFSET}`
+      );
+      const endAt =
+        endH === 24 && endM === 0
+          ? new Date(startAt.getTime() + slotDurationMinutes * 60 * 1000)
+          : new Date(
+              `${dateStr}T${this.pad2(endH)}:${this.pad2(endM)}:00${this.JAKARTA_OFFSET}`
+            );
 
       slots.push({
         date: dateStr,
@@ -125,13 +168,8 @@ export class SlotPolicy {
     const startAtDate = typeof slot.startAt === 'string' ? new Date(slot.startAt) : slot.startAt;
     const endAtDate = typeof slot.endAt === 'string' ? new Date(slot.endAt) : slot.endAt;
 
-    const startHours = this.pad2(startAtDate.getHours());
-    const startMins = this.pad2(startAtDate.getMinutes());
-    const endHours = this.pad2(endAtDate.getHours());
-    const endMins = this.pad2(endAtDate.getMinutes());
-
-    const startTimeLabel = `${startHours}:${startMins}`;
-    const endTimeLabel = `${endHours}:${endMins}`;
+    const startTimeLabel = this.formatTimeInJakarta(startAtDate);
+    const endTimeLabel = this.formatTimeInJakarta(endAtDate);
 
     const remainingCapacity = Math.max(0, slot.capacity - slot.currentOrders);
 
@@ -139,7 +177,7 @@ export class SlotPolicy {
     if (typeof slot.date === 'string') {
       dateStr = slot.date.split('T')[0];
     } else {
-      dateStr = `${slot.date.getFullYear()}-${this.pad2(slot.date.getMonth() + 1)}-${this.pad2(slot.date.getDate())}`;
+      dateStr = this.formatDateInJakarta(slot.date);
     }
 
     // 1. Cek status tenant

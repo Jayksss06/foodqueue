@@ -412,3 +412,296 @@ describe('Production Guard & Payment Environment Config', () => {
     await expect(liveProvider.simulateSandboxCharge('pr-live-001', 16000)).rejects.toThrow(/FORBIDDEN/);
   });
 });
+
+describe('P0 Hardening: Webhook P2002 Idempotency, Refund Order Sync & Atomic CAS', () => {
+  it('returns duplicate response when parallel webhook triggers Prisma P2002 on paymentAttempt.create', async () => {
+    process.env.XENDIT_SECRET_KEY = 'xnd_development_test_key';
+    process.env.XENDIT_WEBHOOK_TOKEN = 'secret-webhook-token';
+
+    const { prisma } = await import('@/lib/prisma');
+    const { PaymentService } = await import('@/server/services/payment.service');
+
+    vi.spyOn(prisma.payment, 'findFirst').mockResolvedValueOnce({
+      id: 'pay-p2002-1',
+      orderId: 'ord-p2002-1',
+      amount: 25000,
+      method: 'QRIS',
+      channelCode: 'QRIS',
+      status: 'PENDING',
+      transactionReference: 'pr-p2002-1',
+      order: {
+        id: 'ord-p2002-1',
+        orderNumber: 'FQ-2026-00099',
+        status: 'PENDING_PAYMENT',
+        tenant: { id: 'ten-1', name: 'Kantin A', ownerId: 'owner-1' },
+      },
+    } as any);
+    vi.spyOn(prisma.paymentAttempt, 'findFirst').mockResolvedValueOnce(null);
+    const p2002Error = Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
+    vi.spyOn(prisma.paymentAttempt, 'create').mockRejectedValueOnce(p2002Error);
+
+    const res = await PaymentService.handleXenditWebhook(
+      {
+        event: 'payment.failure',
+        data: {
+          payment_id: 'py-race-1',
+          payment_request_id: 'pr-p2002-1',
+          failure_code: 'EXPIRED',
+          status: 'FAILED',
+        },
+      },
+      'secret-webhook-token'
+    );
+
+    expect(res).toEqual({
+      received: true,
+      processed: false,
+      duplicate: true,
+      paymentId: 'pay-p2002-1',
+    });
+  });
+
+  it('transitions CANCELLED or REJECTED order to REFUNDED on REFUND_SUCCEEDED webhook', async () => {
+    process.env.XENDIT_SECRET_KEY = 'xnd_development_test_key';
+    process.env.XENDIT_WEBHOOK_TOKEN = 'secret-webhook-token';
+
+    const { prisma } = await import('@/lib/prisma');
+    const { PaymentService } = await import('@/server/services/payment.service');
+    const { OrderService } = await import('@/server/services/order.service');
+
+    vi.spyOn(prisma.payment, 'findFirst').mockResolvedValueOnce({
+      id: 'pay-rfd-1',
+      orderId: 'ord-rfd-1',
+      amount: 39000,
+      method: 'QRIS',
+      channelCode: 'QRIS',
+      status: 'PAID',
+      transactionReference: 'pr-rfd-1',
+      order: {
+        id: 'ord-rfd-1',
+        orderNumber: 'FQ-2026-00100',
+        status: 'REJECTED',
+        tenant: { id: 'ten-1', name: 'Kantin A', ownerId: 'owner-1' },
+      },
+    } as any);
+    vi.spyOn(prisma.paymentAttempt, 'findFirst').mockResolvedValueOnce(null);
+    vi.spyOn(prisma.paymentAttempt, 'create').mockResolvedValueOnce({ id: 'att-rfd-1' } as any);
+    vi.spyOn(prisma.payment, 'update').mockResolvedValueOnce({ id: 'pay-rfd-1', status: 'REFUNDED' } as any);
+    const changeStatusSpy = vi
+      .spyOn(OrderService, 'changeOrderStatus')
+      .mockResolvedValueOnce({ id: 'ord-rfd-1', status: 'REFUNDED' } as any);
+
+    const res = await PaymentService.handleXenditWebhook(
+      {
+        event: 'refund.succeeded',
+        data: {
+          id: 'rfd-wh-001',
+          payment_request_id: 'pr-rfd-1',
+          amount: 39000,
+          status: 'SUCCEEDED',
+        },
+      },
+      'secret-webhook-token'
+    );
+
+    expect(res).toEqual({
+      received: true,
+      processed: true,
+      action: 'REFUND_SUCCEEDED',
+      paymentId: 'pay-rfd-1',
+    });
+    expect(changeStatusSpy).toHaveBeenCalledWith(
+      { id: 'SYSTEM', role: 'SYSTEM' },
+      'ord-rfd-1',
+      'REFUNDED',
+      expect.stringContaining('rfd-wh-001')
+    );
+  });
+
+  it('throws CONFLICT and skips external gateway side-effects when atomic CAS fails in OrderService.changeOrderStatus', async () => {
+    const { prisma } = await import('@/lib/prisma');
+    const { OrderService } = await import('@/server/services/order.service');
+    const factory = await import('@/server/providers/payment/payment-provider.factory');
+
+    vi.spyOn(prisma.order, 'findUnique').mockResolvedValueOnce({
+      id: 'ord-cas-1',
+      orderNumber: 'FQ-2026-00101',
+      status: 'PAID',
+      tenantId: 'ten-1',
+      pickupSlotId: 'slot-1',
+      userId: 'user-1',
+      items: [],
+      payment: {
+        id: 'pay-cas-1',
+        status: 'PAID',
+        provider: 'XENDIT',
+        amount: 25000,
+        channelCode: 'QRIS',
+        transactionReference: 'pr-cas-1',
+      },
+      tenant: { id: 'ten-1', name: 'Kantin A', ownerId: 'owner-1' },
+      pickupSlot: { id: 'slot-1' },
+    } as any);
+
+    const mockTx = {
+      order: {
+        updateMany: vi.fn().mockResolvedValueOnce({ count: 0 }),
+        findUniqueOrThrow: vi.fn(),
+      },
+    };
+    vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(mockTx));
+    const providerSpy = vi.spyOn(factory, 'getPaymentProviderByName');
+
+    await expect(
+      OrderService.changeOrderStatus({ id: 'owner-1', role: 'TENANT', tenantId: 'ten-1' }, 'ord-cas-1', 'REJECTED', 'Stok habis')
+    ).rejects.toThrow('CONFLICT: Status pesanan telah berubah oleh proses lain.');
+
+    expect(mockTx.order.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'ord-cas-1', status: 'PAID' },
+        data: expect.objectContaining({ status: 'REJECTED' }),
+      })
+    );
+    expect(mockTx.order.findUniqueOrThrow).not.toHaveBeenCalled();
+    expect(providerSpy).not.toHaveBeenCalled();
+  });
+
+  it('uses SYSTEM actor when PaymentService.simulatePaymentOutcome succeeds', async () => {
+    (process.env as any).NODE_ENV = 'development';
+    process.env.PAYMENT_PROVIDER = 'MOCK';
+    process.env.ENABLE_PAYMENT_SIMULATION = 'true';
+
+    const { prisma } = await import('@/lib/prisma');
+    const { PaymentService } = await import('@/server/services/payment.service');
+    const { OrderService } = await import('@/server/services/order.service');
+    const { NotificationService } = await import('@/server/services/notification.service');
+
+    vi.spyOn(prisma.order, 'findUnique').mockResolvedValueOnce({
+      id: 'ord-sim-1',
+      orderNumber: 'FQ-2026-00102',
+      userId: 'cust-1',
+      isGuest: false,
+      guestToken: null,
+      status: 'PENDING_PAYMENT',
+      total: 18000,
+      expiresAt: new Date(Date.now() + 60_000),
+      payment: {
+        id: 'pay-sim-1',
+        provider: 'MOCK',
+        method: 'QRIS',
+        channelCode: 'QRIS',
+        status: 'PENDING',
+      },
+      tenant: { id: 'ten-1', name: 'Kantin A', ownerId: 'owner-1' },
+    } as any);
+    vi.spyOn(prisma.paymentAttempt, 'create').mockResolvedValueOnce({ id: 'att-sim-1' } as any);
+    vi.spyOn(prisma.payment, 'update').mockResolvedValueOnce({ id: 'pay-sim-1', status: 'PAID' } as any);
+    const changeStatusSpy = vi
+      .spyOn(OrderService, 'changeOrderStatus')
+      .mockResolvedValueOnce({ id: 'ord-sim-1', status: 'PAID' } as any);
+    vi.spyOn(NotificationService, 'createNotification').mockResolvedValueOnce({} as any);
+
+    const res = await PaymentService.simulatePaymentOutcome(
+      {
+        id: 'cust-1',
+        name: 'Budi',
+        email: 'budi@test.com',
+        role: 'CUSTOMER',
+        status: 'ACTIVE',
+        sessionVersion: 0,
+      },
+      'ord-sim-1',
+      'SUCCESS'
+    );
+
+    expect(res.success).toBe(true);
+    expect(changeStatusSpy).toHaveBeenCalledWith(
+      { id: 'SYSTEM', role: 'SYSTEM' },
+      'ord-sim-1',
+      'PAID',
+      expect.any(String)
+    );
+  });
+
+  it('transitions order to REFUNDED via SYSTEM actor after OrderService.changeOrderStatus receives SUCCESS refund', async () => {
+    const { prisma } = await import('@/lib/prisma');
+    const { OrderService } = await import('@/server/services/order.service');
+    const { PickupSlotService } = await import('@/server/services/pickup-slot.service');
+    const { NotificationService } = await import('@/server/services/notification.service');
+    const factory = await import('@/server/providers/payment/payment-provider.factory');
+
+    vi.spyOn(prisma.order, 'findUnique').mockResolvedValueOnce({
+      id: 'ord-rfd-sync-1',
+      orderNumber: 'FQ-2026-00103',
+      status: 'PAID',
+      tenantId: 'ten-1',
+      pickupSlotId: 'slot-1',
+      userId: 'user-1',
+      items: [{ menuId: 'menu-1', quantity: 1 }],
+      payment: {
+        id: 'pay-rfd-sync-1',
+        status: 'PAID',
+        provider: 'XENDIT',
+        method: 'QRIS',
+        amount: 30000,
+        channelCode: 'QRIS',
+        transactionReference: 'pr-rfd-sync-1',
+      },
+      tenant: { id: 'ten-1', name: 'Kantin A', ownerId: 'owner-1' },
+      pickupSlot: { id: 'slot-1' },
+    } as any);
+
+    const mockTx = {
+      order: {
+        updateMany: vi.fn().mockResolvedValueOnce({ count: 1 }),
+        findUniqueOrThrow: vi.fn().mockResolvedValueOnce({ id: 'ord-rfd-sync-1', status: 'REJECTED' }),
+      },
+      $executeRaw: vi.fn().mockResolvedValueOnce(1),
+      orderStatusLog: { create: vi.fn().mockResolvedValueOnce({}) },
+      user: { findUnique: vi.fn().mockResolvedValueOnce({ id: 'owner-1' }) },
+    };
+    vi.spyOn(prisma, '$transaction').mockImplementationOnce(async (cb: any) => cb(mockTx));
+    vi.spyOn(PickupSlotService, 'releaseSlot').mockResolvedValueOnce(undefined);
+    vi.spyOn(NotificationService, 'createNotification').mockResolvedValueOnce({} as any);
+    vi.spyOn(factory, 'getPaymentProviderByName').mockReturnValueOnce({
+      refund: vi.fn().mockResolvedValueOnce({
+        status: 'SUCCESS',
+        refundId: 'rfd-auto-777',
+        message: 'Refund QRIS berhasil',
+      }),
+    } as any);
+    vi.spyOn(prisma.paymentAttempt, 'create').mockResolvedValueOnce({ id: 'att-rfd-sync-1' } as any);
+    const paymentUpdateSpy = vi
+      .spyOn(prisma.payment, 'update')
+      .mockResolvedValueOnce({ id: 'pay-rfd-sync-1', status: 'REFUNDED' } as any);
+
+    // Intercept the nested recursive call to changeOrderStatus(..., 'REFUNDED', ...)
+    const origChangeOrderStatus = OrderService.changeOrderStatus.bind(OrderService);
+    const changeStatusSpy = vi
+      .spyOn(OrderService, 'changeOrderStatus')
+      .mockImplementationOnce(origChangeOrderStatus)
+      .mockResolvedValueOnce({ id: 'ord-rfd-sync-1', status: 'REFUNDED' } as any);
+
+    const finalOrder = await OrderService.changeOrderStatus(
+      { id: 'owner-1', role: 'TENANT', tenantId: 'ten-1' },
+      'ord-rfd-sync-1',
+      'REJECTED',
+      'Menu habis'
+    );
+
+    expect(paymentUpdateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'pay-rfd-sync-1' },
+        data: expect.objectContaining({ status: 'REFUNDED' }),
+      })
+    );
+    expect(changeStatusSpy).toHaveBeenNthCalledWith(
+      2,
+      { id: 'SYSTEM', role: 'SYSTEM' },
+      'ord-rfd-sync-1',
+      'REFUNDED',
+      expect.stringContaining('rfd-auto-777')
+    );
+    expect(finalOrder.status).toBe('REFUNDED');
+  });
+});

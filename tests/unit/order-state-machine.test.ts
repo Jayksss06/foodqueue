@@ -5,10 +5,13 @@ import {
 } from '@/server/domain/order-state-machine';
 
 describe('OrderStateMachine Domain Unit Tests', () => {
-  it('should allow valid transition from PENDING_PAYMENT to PAID by SYSTEM or CUSTOMER', () => {
+  it('should allow PENDING_PAYMENT to PAID only by SYSTEM or ADMIN and reject CUSTOMER', () => {
     expect(OrderStateMachine.canTransition('PENDING_PAYMENT', 'PAID', 'SYSTEM')).toBe(true);
-    expect(OrderStateMachine.canTransition('PENDING_PAYMENT', 'PAID', 'CUSTOMER')).toBe(true);
     expect(OrderStateMachine.canTransition('PENDING_PAYMENT', 'PAID', 'ADMIN')).toBe(true);
+    expect(OrderStateMachine.canTransition('PENDING_PAYMENT', 'PAID', 'CUSTOMER')).toBe(false);
+    expect(() =>
+      OrderStateMachine.assertTransition('PENDING_PAYMENT', 'PAID', 'CUSTOMER')
+    ).toThrowError(InvalidOrderTransitionError);
   });
 
   it('should allow customer to cancel order during PENDING_PAYMENT', () => {

@@ -38,6 +38,15 @@ interface StoredPaymentData {
 }
 
 export class PaymentService {
+  private static isPrismaUniqueConstraintError(err: unknown): boolean {
+    return (
+      typeof err === 'object' &&
+      err !== null &&
+      'code' in err &&
+      (err as { code?: unknown }).code === 'P2002'
+    );
+  }
+
   /**
    * Menginisialisasi atau mengambil ulang instruksi pembayaran untuk pesanan PENDING_PAYMENT.
    * Mendukung Registered User & Guest Token serta reuse charge idempoten.
@@ -490,8 +499,47 @@ export class PaymentService {
       };
     }
 
-    if (event.action === 'PAID') {
-      if (event.amount !== undefined && event.amount !== payment.amount) {
+    try {
+      if (event.action === 'PAID') {
+        if (event.amount !== undefined && event.amount !== payment.amount) {
+          await prisma.paymentAttempt.create({
+            data: {
+              paymentId: payment.id,
+              status: 'FAILED',
+              method: payment.method,
+              channelCode: event.channelCode || payment.channelCode,
+              providerEventId: event.eventId,
+              message: `ANOMALY: Nominal webhook Rp ${event.amount} tidak sesuai tagihan Rp ${payment.amount}.`,
+              rawResponse: event.rawPayload as any,
+            },
+          });
+          throw new Error(
+            `PAYMENT_AMOUNT_MISMATCH: Nominal pembayaran tidak cocok (expected ${payment.amount}, got ${event.amount}).`
+          );
+        }
+
+        const settled = await this.settleOrderPayment({
+          paymentId: payment.id,
+          orderId: payment.orderId,
+          gatewayPaymentId: event.gatewayPaymentId,
+          providerEventId: event.eventId,
+          channelCode: event.channelCode || payment.channelCode,
+          note: `Pembayaran ${getChannelLabel(event.channelCode || payment.channelCode, payment.method)} berhasil diverifikasi via webhook Xendit.`,
+          rawResponse: event.rawPayload,
+        });
+
+        return {
+          received: true,
+          processed: true,
+          action: 'PAID',
+          paymentId: payment.id,
+          orderId: payment.orderId,
+          orderStatus: settled.orderStatus,
+          alreadyPaid: settled.alreadyPaid,
+        };
+      }
+
+      if (event.action === 'FAILED') {
         await prisma.paymentAttempt.create({
           data: {
             paymentId: payment.id,
@@ -499,162 +547,144 @@ export class PaymentService {
             method: payment.method,
             channelCode: event.channelCode || payment.channelCode,
             providerEventId: event.eventId,
-            message: `ANOMALY: Nominal webhook Rp ${event.amount} tidak sesuai tagihan Rp ${payment.amount}.`,
+            message: `Pembayaran gagal di Xendit (${event.failureCode || event.eventName}).`,
             rawResponse: event.rawPayload as any,
           },
         });
-        throw new Error(
-          `PAYMENT_AMOUNT_MISMATCH: Nominal pembayaran tidak cocok (expected ${payment.amount}, got ${event.amount}).`
-        );
-      }
 
-      const settled = await this.settleOrderPayment({
-        paymentId: payment.id,
-        orderId: payment.orderId,
-        gatewayPaymentId: event.gatewayPaymentId,
-        providerEventId: event.eventId,
-        channelCode: event.channelCode || payment.channelCode,
-        note: `Pembayaran ${getChannelLabel(event.channelCode || payment.channelCode, payment.method)} berhasil diverifikasi via webhook Xendit.`,
-        rawResponse: event.rawPayload,
-      });
+        // Hanya ubah ke FAILED jika masih PENDING dan ini adalah payment_request aktif terbaru
+        if (
+          payment.status === 'PENDING' &&
+          (!event.paymentRequestId || payment.transactionReference === event.paymentRequestId)
+        ) {
+          await prisma.payment.updateMany({
+            where: { id: payment.id, status: 'PENDING' },
+            data: { status: 'FAILED' },
+          });
+        }
 
-      return {
-        received: true,
-        processed: true,
-        action: 'PAID',
-        paymentId: payment.id,
-        orderId: payment.orderId,
-        orderStatus: settled.orderStatus,
-        alreadyPaid: settled.alreadyPaid,
-      };
-    }
-
-    if (event.action === 'FAILED') {
-      await prisma.paymentAttempt.create({
-        data: {
-          paymentId: payment.id,
-          status: 'FAILED',
-          method: payment.method,
-          channelCode: event.channelCode || payment.channelCode,
-          providerEventId: event.eventId,
-          message: `Pembayaran gagal di Xendit (${event.failureCode || event.eventName}).`,
-          rawResponse: event.rawPayload as any,
-        },
-      });
-
-      // Hanya ubah ke FAILED jika masih PENDING dan ini adalah payment_request aktif terbaru
-      if (
-        payment.status === 'PENDING' &&
-        (!event.paymentRequestId || payment.transactionReference === event.paymentRequestId)
-      ) {
-        await prisma.payment.updateMany({
-          where: { id: payment.id, status: 'PENDING' },
-          data: { status: 'FAILED' },
-        });
-      }
-
-      return {
-        received: true,
-        processed: true,
-        action: 'FAILED',
-        paymentId: payment.id,
-      };
-    }
-
-    if (event.action === 'EXPIRED') {
-      // Cegah expiry charge lama (misal user ganti dari QRIS ke VA) membatalkan charge aktif baru!
-      if (event.paymentRequestId && payment.transactionReference !== event.paymentRequestId) {
-        await prisma.paymentAttempt.create({
-          data: {
-            paymentId: payment.id,
-            status: 'EXPIRED',
-            method: payment.method,
-            channelCode: event.channelCode || payment.channelCode,
-            providerEventId: event.eventId,
-            message: `Charge lama (${event.paymentRequestId}) kedaluwarsa; charge aktif (${payment.transactionReference}) tetap berlaku.`,
-            rawResponse: event.rawPayload as any,
-          },
-        });
         return {
           received: true,
-          processed: false,
-          reason: 'SUPERSEDED_CHARGE_EXPIRED',
+          processed: true,
+          action: 'FAILED',
+          paymentId: payment.id,
         };
       }
 
-      await this.markPaymentExpired(
-        payment.id,
-        payment.orderId,
-        payment.transactionReference,
-        event.eventId,
-        event.rawPayload
-      );
+      if (event.action === 'EXPIRED') {
+        // Cegah expiry charge lama (misal user ganti dari QRIS ke VA) membatalkan charge aktif baru!
+        if (event.paymentRequestId && payment.transactionReference !== event.paymentRequestId) {
+          await prisma.paymentAttempt.create({
+            data: {
+              paymentId: payment.id,
+              status: 'EXPIRED',
+              method: payment.method,
+              channelCode: event.channelCode || payment.channelCode,
+              providerEventId: event.eventId,
+              message: `Charge lama (${event.paymentRequestId}) kedaluwarsa; charge aktif (${payment.transactionReference}) tetap berlaku.`,
+              rawResponse: event.rawPayload as any,
+            },
+          });
+          return {
+            received: true,
+            processed: false,
+            reason: 'SUPERSEDED_CHARGE_EXPIRED',
+          };
+        }
 
-      return {
-        received: true,
-        processed: true,
-        action: 'EXPIRED',
-        paymentId: payment.id,
-      };
-    }
+        await this.markPaymentExpired(
+          payment.id,
+          payment.orderId,
+          payment.transactionReference,
+          event.eventId,
+          event.rawPayload
+        );
 
-    if (event.action === 'REFUND_SUCCEEDED') {
-      await prisma.payment.update({
-        where: { id: payment.id },
-        data: {
-          status: 'REFUNDED',
-          refundedAt: new Date(),
-        },
-      });
-
-      await prisma.paymentAttempt.create({
-        data: {
+        return {
+          received: true,
+          processed: true,
+          action: 'EXPIRED',
           paymentId: payment.id,
-          status: 'REFUNDED',
-          method: payment.method,
-          channelCode: payment.channelCode,
-          providerEventId: event.eventId,
-          message: `Refund ${event.refundId || ''} berhasil dikonfirmasi oleh Xendit.`,
-          rawResponse: event.rawPayload as any,
-        },
-      });
+        };
+      }
 
-      return {
-        received: true,
-        processed: true,
-        action: 'REFUND_SUCCEEDED',
-        paymentId: payment.id,
-      };
-    }
+      if (event.action === 'REFUND_SUCCEEDED') {
+        await prisma.paymentAttempt.create({
+          data: {
+            paymentId: payment.id,
+            status: 'REFUNDED',
+            method: payment.method,
+            channelCode: payment.channelCode,
+            providerEventId: event.eventId,
+            message: `Refund ${event.refundId || ''} berhasil dikonfirmasi oleh Xendit.`,
+            rawResponse: event.rawPayload as any,
+          },
+        });
 
-    if (event.action === 'REFUND_FAILED') {
-      await prisma.paymentAttempt.create({
-        data: {
+        await prisma.payment.update({
+          where: { id: payment.id },
+          data: {
+            status: 'REFUNDED',
+            refundedAt: new Date(),
+          },
+        });
+
+        if (payment.order.status === 'CANCELLED' || payment.order.status === 'REJECTED') {
+          await OrderService.changeOrderStatus(
+            { id: 'SYSTEM', role: 'SYSTEM' },
+            payment.orderId,
+            'REFUNDED',
+            `Refund ${event.refundId || ''} berhasil dikonfirmasi melalui webhook Xendit.`
+          );
+        }
+
+        return {
+          received: true,
+          processed: true,
+          action: 'REFUND_SUCCEEDED',
           paymentId: payment.id,
-          status: 'FAILED',
-          method: payment.method,
-          channelCode: payment.channelCode,
-          providerEventId: event.eventId,
-          message: `Refund ${event.refundId || ''} gagal di Xendit (${event.failureCode || 'UNKNOWN'}). Perlu tindakan manual Admin.`,
-          rawResponse: event.rawPayload as any,
-        },
-      });
+        };
+      }
 
-      await this.notifyAdmins(
-        'Refund Xendit Gagal',
-        `Refund untuk pesanan #${payment.order.orderNumber} gagal (${event.failureCode || 'UNKNOWN'}). Mohon proses pengembalian dana manual.`,
-        `/admin/orders`
-      );
+      if (event.action === 'REFUND_FAILED') {
+        await prisma.paymentAttempt.create({
+          data: {
+            paymentId: payment.id,
+            status: 'FAILED',
+            method: payment.method,
+            channelCode: payment.channelCode,
+            providerEventId: event.eventId,
+            message: `Refund ${event.refundId || ''} gagal di Xendit (${event.failureCode || 'UNKNOWN'}). Perlu tindakan manual Admin.`,
+            rawResponse: event.rawPayload as any,
+          },
+        });
 
-      return {
-        received: true,
-        processed: true,
-        action: 'REFUND_FAILED',
-        paymentId: payment.id,
-      };
+        await this.notifyAdmins(
+          'Refund Xendit Gagal',
+          `Refund untuk pesanan #${payment.order.orderNumber} gagal (${event.failureCode || 'UNKNOWN'}). Mohon proses pengembalian dana manual.`,
+          `/admin/orders`
+        );
+
+        return {
+          received: true,
+          processed: true,
+          action: 'REFUND_FAILED',
+          paymentId: payment.id,
+        };
+      }
+
+      return { received: true, processed: false };
+    } catch (err) {
+      if (this.isPrismaUniqueConstraintError(err)) {
+        return {
+          received: true,
+          processed: false,
+          duplicate: true,
+          paymentId: payment.id,
+        };
+      }
+      throw err;
     }
-
-    return { received: true, processed: false };
   }
 
   /**
@@ -1032,7 +1062,7 @@ export class PaymentService {
       });
 
       const updatedOrder = await OrderService.changeOrderStatus(
-        { id: sessionUser?.id || null, role: 'CUSTOMER' },
+        { id: 'SYSTEM', role: 'SYSTEM' },
         order.id,
         'PAID',
         'Pembayaran simulasi berhasil diverifikasi.'

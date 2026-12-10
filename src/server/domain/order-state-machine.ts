@@ -14,7 +14,7 @@ export const ORDER_TRANSITIONS: TransitionRule[] = [
   {
     from: 'PENDING_PAYMENT',
     to: 'PAID',
-    allowedActors: ['SYSTEM', 'ADMIN', 'CUSTOMER'],
+    allowedActors: ['SYSTEM', 'ADMIN'],
     description: 'Pembayaran order terkonfirmasi berhasil',
   },
   {
