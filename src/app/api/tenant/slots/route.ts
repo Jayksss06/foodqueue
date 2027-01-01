@@ -4,6 +4,7 @@ import { prisma } from '@/lib/prisma';
 import { apiSuccess, apiForbidden, apiNotFound } from '@/server/http/response';
 import { handleRouteError } from '@/server/http/error-handler';
 import { PickupSlotService } from '@/server/services/pickup-slot.service';
+import { SlotPolicy } from '@/server/domain/slot-policy';
 import { z } from 'zod';
 
 const updateSlotSchema = z.object({
@@ -20,20 +21,22 @@ export const GET = withAuth(
       }
 
       const { searchParams } = new URL(req.url);
-      const now = new Date();
-      const defaultDateStr = `${now.getFullYear()}-${(now.getMonth() + 1).toString().padStart(2, '0')}-${now.getDate().toString().padStart(2, '0')}`;
-      const dateStr = searchParams.get('date') || defaultDateStr;
+      const defaultDateStr = SlotPolicy.formatDateInJakarta(new Date());
+      const rawDate = searchParams.get('date')?.trim();
+      const dateStr = rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : defaultDateStr;
 
       // Ensure slots exist for date
       await PickupSlotService.ensureDailySlots(ctx.user.tenantId, dateStr);
 
-      const [year, month, day] = dateStr.split('-').map((n) => parseInt(n, 10));
-      const targetDate = new Date(year, month - 1, day);
+      const { startOfDay, endOfDay } = SlotPolicy.getJakartaDayBounds(dateStr);
 
       const slots = await prisma.pickupSlot.findMany({
         where: {
           tenantId: ctx.user.tenantId,
-          date: targetDate,
+          startAt: {
+            gte: startOfDay,
+            lte: endOfDay,
+          },
         },
         orderBy: { startAt: 'asc' },
       });

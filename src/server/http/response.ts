@@ -43,3 +43,26 @@ export function apiBadRequest(message: string, code = 'BAD_REQUEST', details?: u
 export function apiConflict(code: string, message: string, details?: unknown) {
   return apiError(code, message, 409, details);
 }
+
+/**
+ * Safely parses and clamps pagination query parameters to prevent heavy queries or negative skips.
+ */
+export function parsePagination(
+  searchParams: URLSearchParams,
+  defaultPageSize = 25,
+  maxPageSize = 100
+): { page: number; pageSize: number } {
+  const rawPage = Number.parseInt(searchParams.get('page') || '1', 10);
+  const rawPageSize = Number.parseInt(
+    searchParams.get('pageSize') || String(defaultPageSize),
+    10
+  );
+
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
+  const pageSize =
+    Number.isFinite(rawPageSize) && rawPageSize >= 1
+      ? Math.min(rawPageSize, maxPageSize)
+      : defaultPageSize;
+
+  return { page, pageSize };
+}

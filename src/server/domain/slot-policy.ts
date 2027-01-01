@@ -93,6 +93,33 @@ export class SlotPolicy {
   }
 
   /**
+   * Mendapatkan indeks hari (0 = Minggu ... 6 = Sabtu) untuk string tanggal "YYYY-MM-DD" pada zona waktu WIB,
+   * deterministik di server UTC maupun lokal.
+   */
+  public static getDayOfWeekInJakarta(dateStr: string): number {
+    // Pukul 12:00 WIB = 05:00 UTC di tanggal kalender yang sama
+    return new Date(`${dateStr}T12:00:00${this.JAKARTA_OFFSET}`).getUTCDay();
+  }
+
+  /**
+   * Mengonversi "YYYY-MM-DD" menjadi Date UTC midnight yang aman untuk kolom PostgreSQL `@db.Date` Prisma.
+   */
+  public static getUtcDateOnly(dateStr: string): Date {
+    return new Date(`${dateStr}T00:00:00.000Z`);
+  }
+
+  /**
+   * Mengembalikan batas awal dan akhir hari (00:00:00.000 s/d 23:59:59.999 WIB) dalam UTC Date
+   * untuk query rentang `startAt` yang konsisten di server UTC (Vercel).
+   */
+  public static getJakartaDayBounds(dateStr: string): { startOfDay: Date; endOfDay: Date } {
+    return {
+      startOfDay: new Date(`${dateStr}T00:00:00.000${this.JAKARTA_OFFSET}`),
+      endOfDay: new Date(`${dateStr}T23:59:59.999${this.JAKARTA_OFFSET}`),
+    };
+  }
+
+  /**
    * Parse time string "HH:mm" menjadi total menit dari 00:00
    */
   public static parseTimeToMinutes(timeStr: string): number {

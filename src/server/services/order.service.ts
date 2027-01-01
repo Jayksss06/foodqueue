@@ -116,8 +116,12 @@ export class OrderService {
     // Pastikan PostgreSQL sequence non-blokir tersedia sebelum membuka transaksi checkout
     await this.ensureOrderNumberSequence();
 
+    // Kumpulkan perubahan harga cart item yang perlu disinkronkan di luar rollback transaksi
+    const staleCartPriceUpdates: Array<{ cartItemId: string; currentPrice: number }> = [];
+
     // 2. Jalankan transaksi atomik untuk anti-spam guard, reservasi stok, kapasitas slot, dan pembuatan order
-    return await prisma.$transaction(
+    try {
+      return await prisma.$transaction(
       async (tx) => {
         // 1c. Database-backed Anti-Spam Guard di dalam transaksi ACID dengan transaction-scoped advisory lock
         // agar beberapa request checkout paralel dengan idempotencyKey berbeda tidak menembus batas 3 unpaid order.
@@ -189,13 +193,10 @@ export class OrderService {
             }
 
             if (item.priceSnapshot !== item.menu.price) {
-              await tx.cartItem.update({
-                where: { id: item.id },
-                data: { priceSnapshot: item.menu.price },
+              staleCartPriceUpdates.push({
+                cartItemId: item.id,
+                currentPrice: item.menu.price,
               });
-              throw new Error(
-                `PRICE_CHANGED: Harga menu ${item.menu.name} telah berubah. Silakan tinjau kembali keranjang Anda.`
-              );
             }
 
             itemsToOrder.push({
@@ -206,6 +207,15 @@ export class OrderService {
               preparationTime: item.menu.preparationTime,
               notes: item.notes,
             });
+          }
+
+          if (staleCartPriceUpdates.length > 0) {
+            const firstChangedItem = cart.items.find(
+              (ci) => ci.id === staleCartPriceUpdates[0].cartItemId
+            );
+            throw new Error(
+              `PRICE_CHANGED: Harga menu ${firstChangedItem?.menu.name || 'tertentu'} telah berubah. Silakan tinjau kembali keranjang Anda.`
+            );
           }
         } else {
           // Guest order atau order dengan item eksplisit dari keranjang lokal
@@ -386,7 +396,23 @@ export class OrderService {
       {
         timeout: 10000,
       }
-    );
+      );
+    } catch (err) {
+      // Sinkronkan priceSnapshot di luar transaksi yang di-rollback agar pembaruan benar-benar tersimpan
+      if (staleCartPriceUpdates.length > 0) {
+        await Promise.all(
+          staleCartPriceUpdates.map((u) =>
+            prisma.cartItem
+              .update({
+                where: { id: u.cartItemId },
+                data: { priceSnapshot: u.currentPrice },
+              })
+              .catch(() => null)
+          )
+        );
+      }
+      throw err;
+    }
   }
 
   /**

@@ -50,25 +50,31 @@ export default function TenantOrdersManagementPage() {
     fetchOrders();
   }, [statusFilter]);
 
-  const handleUpdateStatus = async (orderId: string, nextStatus: string) => {
+  const handleUpdateStatus = async (orderId: string, nextStatus: string, note?: string) => {
     try {
       setUpdatingId(orderId);
       const res = await fetch(`/api/tenant/orders/${orderId}/status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ to: nextStatus }),
+        body: JSON.stringify({ to: nextStatus, ...(note ? { note } : {}) }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.message || 'Gagal mengubah status');
+      if (!res.ok) throw new Error(data.error?.message || data.message || 'Gagal mengubah status');
       await fetchOrders();
       if (selectedOrder && selectedOrder.id === orderId) {
-        setSelectedOrder((prev: any) => ({ ...prev, status: nextStatus }));
+        setSelectedOrder((prev: any) => ({ ...prev, status: data.data?.status || nextStatus }));
       }
     } catch (err: any) {
       alert(err.message);
     } finally {
       setUpdatingId(null);
     }
+  };
+
+  const handleRejectOrder = async (orderId: string, orderNumber: string) => {
+    const reason = prompt(`Alasan menolak pesanan #${orderNumber}? (Pembeli akan diproses refund otomatis)`, 'Stok habis mendadak');
+    if (reason === null) return;
+    await handleUpdateStatus(orderId, 'REJECTED', reason.trim() || 'Ditolak oleh tenant');
   };
 
   const filteredOrders = orders.filter((order) => {
@@ -122,7 +128,8 @@ export default function TenantOrdersManagementPage() {
         <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
           {[
             { label: 'Semua', val: 'ALL' },
-            { label: 'Perlu Dimasak', val: 'PAID' },
+            { label: 'Perlu Diterima', val: 'PAID' },
+            { label: 'Diterima', val: 'ACCEPTED' },
             { label: 'Sedang Dimasak', val: 'PREPARING' },
             { label: 'Siap Diambil', val: 'READY_FOR_PICKUP' },
             { label: 'Selesai', val: 'COMPLETED' },
@@ -250,8 +257,30 @@ export default function TenantOrdersManagementPage() {
                         <OrderStatusBadge status={ord.status} />
                       </td>
                       <td style={{ padding: '0.85rem 1rem', textAlign: 'right' }}>
-                        <div style={{ display: 'inline-flex', gap: '0.4rem' }}>
+                        <div style={{ display: 'inline-flex', gap: '0.4rem', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                           {ord.status === 'PAID' && (
+                            <>
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                disabled={updatingId === ord.id}
+                                onClick={() => handleUpdateStatus(ord.id, 'ACCEPTED')}
+                                style={{ background: 'var(--color-primary-500)' }}
+                              >
+                                Terima
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                disabled={updatingId === ord.id}
+                                onClick={() => handleRejectOrder(ord.id, ord.orderNumber)}
+                                style={{ borderColor: '#FECACA', color: '#DC2626' }}
+                              >
+                                Tolak
+                              </Button>
+                            </>
+                          )}
+                          {ord.status === 'ACCEPTED' && (
                             <Button
                               variant="primary"
                               size="sm"

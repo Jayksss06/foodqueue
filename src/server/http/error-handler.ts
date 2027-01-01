@@ -6,7 +6,9 @@ import { apiError } from './response';
 const ERROR_PREFIX_STATUS_MAP: Array<{ prefix: string; status: number }> = [
   { prefix: 'UNAUTHORIZED:', status: 401 },
   { prefix: 'UNAUTHENTICATED:', status: 401 },
+  { prefix: 'INVALID_CREDENTIALS:', status: 401 },
   { prefix: 'FORBIDDEN:', status: 403 },
+  { prefix: 'ACCOUNT_SUSPENDED:', status: 403 },
   { prefix: 'NOT_FOUND:', status: 404 },
   { prefix: 'BAD_REQUEST:', status: 400 },
   { prefix: 'VALIDATION_ERROR:', status: 400 },
@@ -15,6 +17,11 @@ const ERROR_PREFIX_STATUS_MAP: Array<{ prefix: string; status: number }> = [
   { prefix: 'GUEST_PHONE_REQUIRED:', status: 400 },
   { prefix: 'MENU_NOT_FOUND:', status: 404 },
   { prefix: 'ORDER_EXPIRED:', status: 400 },
+  { prefix: 'CONFLICT:', status: 409 },
+  { prefix: 'EMAIL_TAKEN:', status: 409 },
+  { prefix: 'INSUFFICIENT_STOCK:', status: 409 },
+  { prefix: 'REVIEW_NOT_ALLOWED:', status: 409 },
+  { prefix: 'REVIEW_EXISTS:', status: 409 },
   { prefix: 'ORDER_NOT_PAYABLE:', status: 409 },
   { prefix: 'ORDER_NOT_CANCELLABLE:', status: 409 },
   { prefix: 'ORDER_ALREADY_PICKED_UP:', status: 409 },
@@ -73,7 +80,12 @@ export function handleRouteError(error: unknown): NextResponse {
       }
     }
 
-    return apiError('INTERNAL_ERROR', msg, 500);
+    const safeInternalMessage =
+      process.env.NODE_ENV === 'production'
+        ? 'Terjadi kesalahan internal pada server. Silakan coba lagi.'
+        : msg;
+
+    return apiError('INTERNAL_ERROR', safeInternalMessage, 500);
   }
 
   return apiError('INTERNAL_ERROR', 'Terjadi kesalahan tak terduga.', 500);

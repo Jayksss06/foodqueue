@@ -14,27 +14,37 @@ export async function GET(req: NextRequest) {
       status: 'ACTIVE',
     };
 
+    const andConditions: any[] = [];
+
     if (q) {
-      where.OR = [
-        { name: { contains: q, mode: 'insensitive' } },
-        { description: { contains: q, mode: 'insensitive' } },
-        { location: { contains: q, mode: 'insensitive' } },
-      ];
+      andConditions.push({
+        OR: [
+          { name: { contains: q, mode: 'insensitive' } },
+          { description: { contains: q, mode: 'insensitive' } },
+          { location: { contains: q, mode: 'insensitive' } },
+        ],
+      });
     }
 
     if (category) {
-      where.OR = [
-        { tenantCategory: { slug: category } },
-        {
-          menus: {
-            some: {
-              category: { slug: category },
-              deletedAt: null,
-              status: 'AVAILABLE',
+      andConditions.push({
+        OR: [
+          { tenantCategory: { slug: category } },
+          {
+            menus: {
+              some: {
+                category: { slug: category },
+                deletedAt: null,
+                status: 'AVAILABLE',
+              },
             },
           },
-        },
-      ];
+        ],
+      });
+    }
+
+    if (andConditions.length > 0) {
+      where.AND = andConditions;
     }
 
     if (openNow) {

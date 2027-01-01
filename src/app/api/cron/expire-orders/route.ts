@@ -1,7 +1,21 @@
+import crypto from 'crypto';
 import { NextRequest } from 'next/server';
 import { OrderService } from '@/server/services/order.service';
 import { apiSuccess, apiUnauthorized } from '@/server/http/response';
 import { handleRouteError } from '@/server/http/error-handler';
+
+function isValidCronBearer(authHeader: string | null, expectedSecret: string): boolean {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return false;
+  }
+  const receivedSecret = authHeader.slice('Bearer '.length).trim();
+  if (!receivedSecret) {
+    return false;
+  }
+  const receivedDigest = crypto.createHash('sha256').update(receivedSecret).digest();
+  const expectedDigest = crypto.createHash('sha256').update(expectedSecret).digest();
+  return crypto.timingSafeEqual(receivedDigest, expectedDigest);
+}
 
 /**
  * Dedicated endpoint untuk pembersihan pesanan kedaluwarsa secara otomatis
@@ -16,12 +30,9 @@ export async function GET(req: NextRequest) {
       return apiUnauthorized('CRON_SECRET wajib dikonfigurasi pada mode production.');
     }
 
-    // Jika CRON_SECRET dikonfigurasi di environment, verifikasi token pengaman
-    if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
-      const searchParams = new URL(req.url).searchParams;
-      if (searchParams.get('key') !== cronSecret) {
-        return apiUnauthorized('Unauthorized cron request');
-      }
+    // Verifikasi Bearer token secara constant-time (tanpa menerima secret via query URL)
+    if (cronSecret && !isValidCronBearer(authHeader, cronSecret)) {
+      return apiUnauthorized('Unauthorized cron request');
     }
 
     const expiredCount = await OrderService.expireStaleOrders();

@@ -1,20 +1,18 @@
 import { NextRequest } from 'next/server';
-import { withAuth, AuthContext } from '@/server/http/auth-guard';
+import { withAuth, AuthContext, getRouteParam } from '@/server/http/auth-guard';
 import { updateMenuSchema } from '@/validators';
 import { prisma } from '@/lib/prisma';
 import { apiSuccess, apiNotFound, apiForbidden } from '@/server/http/response';
 import { handleRouteError } from '@/server/http/error-handler';
 
 export const PATCH = withAuth(
-  async (req: NextRequest, ctx: AuthContext) => {
+  async (req: NextRequest, ctx: AuthContext, routeContext: unknown) => {
     try {
       if (!ctx.user.tenantId) {
         return apiForbidden('Akun Anda tidak terhubung ke tenant.');
       }
 
-      const url = new URL(req.url);
-      const segments = url.pathname.split('/');
-      const id = segments[segments.length - 1];
+      const id = await getRouteParam(routeContext, 'id', req);
 
       const menu = await prisma.menu.findUnique({ where: { id } });
       if (!menu || menu.tenantId !== ctx.user.tenantId || menu.deletedAt) {
@@ -48,15 +46,13 @@ export const PATCH = withAuth(
 );
 
 export const DELETE = withAuth(
-  async (req: NextRequest, ctx: AuthContext) => {
+  async (req: NextRequest, ctx: AuthContext, routeContext: unknown) => {
     try {
       if (!ctx.user.tenantId) {
         return apiForbidden('Akun Anda tidak terhubung ke tenant.');
       }
 
-      const url = new URL(req.url);
-      const segments = url.pathname.split('/');
-      const id = segments[segments.length - 1];
+      const id = await getRouteParam(routeContext, 'id', req);
 
       const menu = await prisma.menu.findUnique({ where: { id } });
       if (!menu || menu.tenantId !== ctx.user.tenantId || menu.deletedAt) {

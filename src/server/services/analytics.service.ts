@@ -1,13 +1,16 @@
 import { prisma } from '@/lib/prisma';
+import { SlotPolicy } from '../domain/slot-policy';
 
 export class AnalyticsService {
   /**
-   * Mengambil data operasional real-time untuk Dashboard Tenant
+   * Mengambil data operasional real-time untuk Dashboard Tenant (selalu mengacu pada zona waktu WIB)
    */
   public static async getTenantDashboard(tenantId: string, dateStr?: string) {
-    const today = dateStr ? new Date(dateStr) : new Date();
-    const startOfDay = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 0, 0, 0, 0);
-    const endOfDay = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 23, 59, 59, 999);
+    const resolvedDateStr =
+      dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())
+        ? dateStr.trim()
+        : SlotPolicy.formatDateInJakarta(new Date());
+    const { startOfDay, endOfDay } = SlotPolicy.getJakartaDayBounds(resolvedDateStr);
 
     // Ambil semua order tenant untuk operasional hari ini (berdasarkan slot pengambilan hari ini, termasuk pre-order H-1/H-2)
     const orders = await prisma.order.findMany({
@@ -71,8 +74,7 @@ export class AnalyticsService {
         const slotKey = order.pickupSlotId;
         if (!slotMap.has(slotKey)) {
           const s = order.pickupSlot;
-          const pad = (n: number) => n.toString().padStart(2, '0');
-          const timeLabel = `${pad(s.startAt.getHours())}:${pad(s.startAt.getMinutes())}–${pad(s.endAt.getHours())}:${pad(s.endAt.getMinutes())}`;
+          const timeLabel = `${SlotPolicy.formatTimeInJakarta(s.startAt)}–${SlotPolicy.formatTimeInJakarta(s.endAt)}`;
 
           slotMap.set(slotKey, {
             slotId: s.id,
@@ -148,9 +150,16 @@ export class AnalyticsService {
       }),
       prisma.tenant.findMany({
         where: { status: 'ACTIVE' },
-        select: { id: true, name: true, ratingAvg: true, ratingCount: true },
+        select: {
+          id: true,
+          name: true,
+          location: true,
+          ratingAvg: true,
+          ratingCount: true,
+          _count: { select: { orders: true } },
+        },
         take: 5,
-        orderBy: { ratingAvg: 'desc' },
+        orderBy: [{ orders: { _count: 'desc' } }, { ratingAvg: 'desc' }],
       }),
     ]);
 
@@ -166,6 +175,15 @@ export class AnalyticsService {
       count: s._count.id,
     }));
 
+    const formattedTopTenants = topTenants.map((t) => ({
+      id: t.id,
+      name: t.name,
+      location: t.location || '-',
+      ratingAvg: t.ratingAvg,
+      ratingCount: t.ratingCount,
+      ordersCount: t._count.orders,
+    }));
+
     return {
       kpi: {
         totalUsers,
@@ -178,7 +196,7 @@ export class AnalyticsService {
         platformFeeCollected: revenueResult._sum.fee || 0,
       },
       statusDistribution,
-      topTenants,
+      topTenants: formattedTopTenants,
     };
   }
 

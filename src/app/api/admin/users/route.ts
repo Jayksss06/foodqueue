@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { withAuth, AuthContext } from '@/server/http/auth-guard';
 import { prisma } from '@/lib/prisma';
-import { apiSuccess } from '@/server/http/response';
+import { apiSuccess, parsePagination } from '@/server/http/response';
 import { handleRouteError } from '@/server/http/error-handler';
 
 export const GET = withAuth(
@@ -11,8 +11,7 @@ export const GET = withAuth(
       const role = searchParams.get('role');
       const status = searchParams.get('status');
       const q = searchParams.get('q')?.trim() || '';
-      const page = parseInt(searchParams.get('page') || '1', 10);
-      const pageSize = parseInt(searchParams.get('pageSize') || '25', 10);
+      const { page, pageSize } = parsePagination(searchParams, 25, 100);
 
       const where: any = {};
       if (role) where.role = role;

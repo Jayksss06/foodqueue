@@ -61,22 +61,28 @@ export default function TenantDashboardPage() {
     return () => clearInterval(interval);
   }, []);
 
-  const handleUpdateStatus = async (orderId: string, nextStatus: string) => {
+  const handleUpdateStatus = async (orderId: string, nextStatus: string, note?: string) => {
     try {
       setUpdatingOrderId(orderId);
       const res = await fetch(`/api/tenant/orders/${orderId}/status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ to: nextStatus }),
+        body: JSON.stringify({ to: nextStatus, ...(note ? { note } : {}) }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.message || 'Gagal mengubah status');
+      if (!res.ok) throw new Error(data.error?.message || data.message || 'Gagal mengubah status');
       await fetchDashboard(true);
     } catch (err: any) {
       alert(err.message);
     } finally {
       setUpdatingOrderId(null);
     }
+  };
+
+  const handleRejectOrder = async (orderId: string, orderNumber: string) => {
+    const reason = prompt(`Alasan menolak pesanan #${orderNumber}? (Pembeli akan diproses refund otomatis)`, 'Stok habis mendadak');
+    if (reason === null) return;
+    await handleUpdateStatus(orderId, 'REJECTED', reason.trim() || 'Ditolak oleh tenant');
   };
 
   if (loading) {
@@ -348,7 +354,8 @@ export default function TenantDashboardPage() {
                     {/* Orders in this Slot */}
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
                       {slot.orders.map((ord: any) => {
-                        const isPending = ord.status === 'PAID' || ord.status === 'ACCEPTED';
+                        const isPaid = ord.status === 'PAID';
+                        const isAccepted = ord.status === 'ACCEPTED';
                         const isPreparing = ord.status === 'PREPARING';
                         const isReady = ord.status === 'READY_FOR_PICKUP';
 
@@ -385,8 +392,31 @@ export default function TenantDashboardPage() {
                             </div>
 
                             {/* Action Buttons based on state machine */}
-                            <div style={{ display: 'flex', gap: '0.5rem' }}>
-                              {isPending && (
+                            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                              {isPaid && (
+                                <>
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    disabled={updatingOrderId === ord.id}
+                                    onClick={() => handleUpdateStatus(ord.id, 'ACCEPTED')}
+                                    style={{ background: 'var(--color-primary-500)' }}
+                                  >
+                                    {updatingOrderId === ord.id ? 'Memperbarui...' : 'Terima Pesanan'}
+                                  </Button>
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={updatingOrderId === ord.id}
+                                    onClick={() => handleRejectOrder(ord.id, ord.orderNumber)}
+                                    style={{ borderColor: '#FECACA', color: '#DC2626' }}
+                                  >
+                                    Tolak
+                                  </Button>
+                                </>
+                              )}
+
+                              {isAccepted && (
                                 <Button
                                   variant="primary"
                                   size="sm"

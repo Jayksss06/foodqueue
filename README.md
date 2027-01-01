@@ -43,11 +43,11 @@ Platform ini dibangun secara *production-ready* dengan standar arsitektur bersih
 - **Frontend & Server Framework**: Next.js 16.3 (App Router), React 19
 - **Bahasa**: TypeScript (Strict Mode)
 - **Styling**: Vanilla CSS Modules & Design Tokens (Sesuai panduan UI/UX tanpa dependensi berat)
-- **Database & ORM**: PostgreSQL (Cloud Neon / Supabase) via Prisma ORM (18 model relasional)
+- **Database & ORM**: PostgreSQL (Cloud Neon / Supabase) via Prisma ORM (19 model relasional)
 - **Keamanan & Sesi**: JWT via `jose` (HTTP-only cookie `fq_session`), Bcrypt Password Hashing, Session Versioning
 - **Validasi Data**: Zod v4 Schemas
 - **QR Code Generator**: `qrcode` (Base64 Data URL)
-- **Unit Testing**: Vitest (19/19 passing pure domain tests)
+- **Unit Testing**: Vitest (79/79 passing unit tests di 10 test suite)
 
 ---
 

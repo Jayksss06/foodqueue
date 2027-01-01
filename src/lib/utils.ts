@@ -11,9 +11,19 @@ export function formatRupiah(amount: number): string {
   }).format(amount);
 }
 
+const JAKARTA_TIMEZONE = 'Asia/Jakarta';
+
+const jakartaTimeFormatter = new Intl.DateTimeFormat('en-GB', {
+  timeZone: JAKARTA_TIMEZONE,
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
 export function formatDateIndo(dateInput: string | Date): string {
   const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
   return new Intl.DateTimeFormat('id-ID', {
+    timeZone: JAKARTA_TIMEZONE,
     weekday: 'long',
     day: 'numeric',
     month: 'short',
@@ -22,17 +32,15 @@ export function formatDateIndo(dateInput: string | Date): string {
 }
 
 export function formatTimeRange(startInput: string | Date, endInput: string | Date): string {
-  const start = typeof startInput === 'string' ? new Date(startInput) : startInput;
-  const end = typeof endInput === 'string' ? new Date(endInput) : endInput;
-
-  const pad = (n: number) => n.toString().padStart(2, '0');
-  return `${pad(start.getHours())}:${pad(start.getMinutes())}–${pad(end.getHours())}:${pad(end.getMinutes())}`;
+  return `${formatSlotTime(startInput)}–${formatSlotTime(endInput)}`;
 }
 
 export function formatSlotTime(dateInput: string | Date): string {
   const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
-  const pad = (n: number) => n.toString().padStart(2, '0');
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const parts = jakartaTimeFormatter.formatToParts(d);
+  const hour = parts.find((p) => p.type === 'hour')?.value ?? '00';
+  const minute = parts.find((p) => p.type === 'minute')?.value ?? '00';
+  return `${hour}:${minute}`;
 }
 
 export function slugify(text: string): string {
@@ -46,11 +54,23 @@ export function slugify(text: string): string {
 
 /**
  * Generate human-friendly 6-character uppercase pickup code without ambiguous characters (e.g. no 0/O, 1/I)
+ * Uses cryptographically secure random bytes (alphabet length 32 = 2^5, so byte & 31 has zero modulo bias).
  */
 export function generatePickupCode(): string {
-  const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 chars
+  const length = 6;
   let result = '';
-  for (let i = 0; i < 6; i++) {
+
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+    const randomBytes = new Uint8Array(length);
+    globalThis.crypto.getRandomValues(randomBytes);
+    for (let i = 0; i < length; i++) {
+      result += chars.charAt(randomBytes[i] & 31);
+    }
+    return result;
+  }
+
+  for (let i = 0; i < length; i++) {
     result += chars.charAt(Math.floor(Math.random() * chars.length));
   }
   return result;

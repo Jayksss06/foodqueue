@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { withAuth, AuthContext } from '@/server/http/auth-guard';
 import { ReviewService } from '@/server/services/review.service';
-import { apiSuccess, apiForbidden } from '@/server/http/response';
+import { apiSuccess, apiForbidden, parsePagination } from '@/server/http/response';
 import { handleRouteError } from '@/server/http/error-handler';
 
 export const GET = withAuth(
@@ -12,8 +12,7 @@ export const GET = withAuth(
       }
 
       const { searchParams } = new URL(req.url);
-      const page = parseInt(searchParams.get('page') || '1', 10);
-      const pageSize = parseInt(searchParams.get('pageSize') || '20', 10);
+      const { page, pageSize } = parsePagination(searchParams, 20, 100);
 
       const result = await ReviewService.getTenantReviews(ctx.user.tenantId, page, pageSize);
       return apiSuccess(result.items, result.meta);

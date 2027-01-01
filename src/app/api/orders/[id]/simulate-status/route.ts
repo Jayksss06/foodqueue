@@ -53,7 +53,7 @@ export const POST = withOptionalAuth(
       const isTenantAuthorized = ctx.user?.role === 'TENANT' && ctx.user.tenantId === order.tenantId;
       const isAdminAuthorized = ctx.user?.role === 'ADMIN';
 
-      if (!isGuestAuthorized && !isCustomerAuthorized && !isTenantAuthorized && !isAdminAuthorized && !token) {
+      if (!isGuestAuthorized && !isCustomerAuthorized && !isTenantAuthorized && !isAdminAuthorized) {
         return apiNotFound('Pesanan tidak ditemukan atau token tidak valid.');
       }
 

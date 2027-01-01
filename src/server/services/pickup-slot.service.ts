@@ -21,9 +21,9 @@ export class PickupSlotService {
 
     const resolvedTenantId = tenant.id;
 
-    const [year, month, day] = dateStr.split('-').map((n) => parseInt(n, 10));
-    const targetDate = new Date(year, month - 1, day);
-    const dayOfWeek = targetDate.getDay();
+    const targetDate = SlotPolicy.getUtcDateOnly(dateStr);
+    const dayOfWeek = SlotPolicy.getDayOfWeekInJakarta(dateStr);
+    const { startOfDay, endOfDay } = SlotPolicy.getJakartaDayBounds(dateStr);
 
     const opHour = tenant.operatingHours.find((h) => h.dayOfWeek === dayOfWeek);
     if (!opHour || opHour.isClosed) {
@@ -42,11 +42,14 @@ export class PickupSlotService {
 
     if (slotDefs.length === 0) return;
 
-    // Cek apakah slot sudah pernah di-generate sebelumnya untuk tanggal ini
+    // Cek berdasarkan rentang startAt WIB agar konsisten di server UTC (Vercel)
     const existingCount = await prisma.pickupSlot.count({
       where: {
         tenantId: resolvedTenantId,
-        date: targetDate,
+        startAt: {
+          gte: startOfDay,
+          lte: endOfDay,
+        },
       },
     });
 
@@ -91,9 +94,7 @@ export class PickupSlotService {
     const resolvedTenantId = tenant.id;
     await this.ensureDailySlots(resolvedTenantId, dateStr);
 
-    const [year, month, day] = dateStr.split('-').map((n) => parseInt(n, 10));
-    const startOfDay = new Date(year, month - 1, day, 0, 0, 0, 0);
-    const endOfDay = new Date(year, month - 1, day, 23, 59, 59, 999);
+    const { startOfDay, endOfDay } = SlotPolicy.getJakartaDayBounds(dateStr);
 
     const slots = await prisma.pickupSlot.findMany({
       where: {
